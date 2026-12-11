@@ -96,9 +96,12 @@ free_text_anonymization:
   #   image: ghcr.io/datakaveri/skald-fta@sha256:<digest>
   # A mutable tag can be repushed and breaks the trust model, exactly as noted
   # for the SKALD image in docker-compose.yml.
-  # v1.3 (2026-11-22): FHIR mode, built on python:3.10-slim-bookworm with the NER
-  # stack pinned (transformers 5.17.0); IndicNER and XLM-RoBERTa cached in the image.
-  image: ghcr.io/datakaveri/skald-fta@sha256:e0844308e62350d86b12e9a926088bb1f37642e2dab1f6ccbc1ceb1dede20c78
+  # v1.5 (2026-12-11): tag skald-fta-v1.5.0 of Grievance-data-anonymization. The
+  # v1.3 engine rebuilt from git (v1.4, output-equivalent to v1.3) plus rules for
+  # US-format phone numbers, police belt numbers ("512/Ambala", "108/AMB") and
+  # names after EASI / "Si". IndicNER and XLM-RoBERTa cached in the image.
+  # Previous pin (v1.3): sha256:e0844308e62350d86b12e9a926088bb1f37642e2dab1f6ccbc1ceb1dede20c78
+  image: ghcr.io/datakaveri/skald-fta@sha256:11ab7227760abefa095ba36acf24c7583c9779773520ee722f540db9c3caa013
   # If the client-supplied docker-compose.yml declares a service with this
   # name, its `image:` wins over the pin above — that is how the forthcoming
   # skald-fta compose entry gets honoured without a code change.
@@ -215,5 +218,6 @@ image_policy:
       - 9570cfb69d87a1ddbd0b1c825db4b0abd3e2d0ba33fbd175c60639b6a2160a52
     ghcr.io/datakaveri/skald-fta:
       - e0844308e62350d86b12e9a926088bb1f37642e2dab1f6ccbc1ceb1dede20c78  # v1.3
+      - 11ab7227760abefa095ba36acf24c7583c9779773520ee722f540db9c3caa013  # v1.5.0 (2026-12-11)
     ghcr.io/kailash-reddy/differential-privacy:
       - fbdb13cc8ba63652c08fd9423f24aa73a769ae8a90c0925779d646b4aca6bf8a
