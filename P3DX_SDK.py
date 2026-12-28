@@ -3665,6 +3665,19 @@ def encrypt_and_upload_output(config_path="DPconfig.json"):
 
     container_base_url = urls["outputContainerUrl"].rstrip("/")
 
+    # Column renames the user chose in the privacy assistant (config root
+    # `output_renames`). Applied here, after SKALD and before either upload
+    # path, so the blob and the direct-download result both carry them. Never
+    # fails the job; see lib/output_renames.py.
+    try:
+        from lib.output_renames import apply_output_renames
+        renamed = apply_output_renames(
+            output_dir, config.paths.tee_input_config, config.get_path('status'))
+        if renamed:
+            print(f"Output column renames: {json.dumps(renamed)}")
+    except Exception as e:
+        print(f"Output column renames not applied: {e}")
+
     # Direct-upload mode short-circuits ALL format-based branching below: the
     # output must go through the browser-held output key regardless of
     # whether the underlying dataset was csv/json/excel/dicom, so this check
