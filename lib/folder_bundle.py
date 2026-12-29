@@ -409,6 +409,11 @@ def configured_columns(section: dict) -> set:
         value = section.get(key)
         if isinstance(value, dict):
             cols.update(value.keys())
+    # The UI writes encrypt as [{"phone": {"format_preserving": true}}, ...];
+    # a hand-written config may list plain names.
+    encrypt = section.get("encrypt")
+    for item in encrypt if isinstance(encrypt, list) else []:
+        cols.update([item] if isinstance(item, str) else item if isinstance(item, dict) else [])
     sensitive = section.get("sensitive_parameter")
     if isinstance(sensitive, str):
         cols.add(sensitive)

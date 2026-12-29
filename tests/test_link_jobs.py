@@ -246,6 +246,22 @@ class Folders(LinkJob):
         self.assertEqual(self.seen, ["data.csv"])
         self.assertIn("generalized.csv", self.results())
 
+    def test_a_folder_with_encrypted_columns(self):
+        self.azure.put("data", "a.csv", b"id,phone,email\n1,2,x\n")
+        self.azure.put("data", "sub/b.csv", b"id,phone,email\n2,3,y\n")
+        self.job("skald", "/", {"data_type": "t", "t": {
+            "insensitive_columns": ["id"],
+            "encrypt": [{"phone": {"format_preserving": True}}, "email"]}})
+        self.run_job(self.skald(("generalized.csv", "id\n1\n2\n")))
+        self.assertIn("generalized.csv", self.results())
+
+    def test_a_column_the_config_does_not_name_is_still_refused(self):
+        self.azure.put("data", "a.csv", b"id,ward\n1,W1\n")
+        self.job("skald", "/", {"data_type": "t", "t": {
+            "insensitive_columns": ["id"], "encrypt": [{"phone": {"format_preserving": False}}]}})
+        with self.assertRaisesRegex(ValueError, "never mentions.*ward"):
+            self.fd.fetch_and_decrypt_tee()
+
     def test_a_dicom_folder_file_by_file(self):
         self.azure.put("data", "ct/1.dcm", DICOM + b"1")
         self.azure.put("data", "ct/s/2.dcm", DICOM + b"2")
