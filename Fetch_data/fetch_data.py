@@ -342,7 +342,7 @@ def _stage_cloud_folder(dataset_url, keyvault_url, output_dir, plain=False, expe
     try:
         result = folder_bundle.combine_tabular(
             get_members(),
-            plan.fmt, section, dest_path, spool_dir=output_dir, same_columns=plain)
+            plan.fmt, section, dest_path, spool_dir=output_dir, same_columns=plain or bool(expected))
     except folder_bundle.FolderError as e:
         raise ValueError(f"Cloud folder rejected: {e}") from None
     if plain:
@@ -431,6 +431,36 @@ def _input_filename(dataset_url, output_format):
     return filename
 
 
+def _staged_format(filename, output_format):
+    return {".csv": "csv", ".json": "json", ".xlsx": "excel", ".xls": "excel",
+            ".dcm": "dicom"}.get(os.path.splitext(filename)[1].lower(), output_format)
+
+
+def _check_type(name, expected, what):
+    """The configuration was made from a sample of type `expected` (or None:
+    the job does not say)."""
+    from lib import blob_folder
+    try:
+        blob_folder.check_format(blob_folder.format_of(name), expected)
+    except blob_folder.FolderError as e:
+        raise ValueError(f"{what}: {e}") from None
+
+
+def _check_columns(path, fmt, what):
+    """Refuse, and delete, a table whose columns are not the sample's: SKALD
+    would write a column the configuration does not name unchanged."""
+    import P3DX_SDK
+    from lib import folder_bundle
+    if fmt not in ("csv", "json", "excel") or P3DX_SDK.current_application() != "skald":
+        return
+    try:
+        _, section = folder_bundle.load_section(config.paths.tee_input_config)
+        folder_bundle.check_table_matches(path, fmt, section)
+    except folder_bundle.FolderError as e:
+        os.unlink(path)
+        raise ValueError(f"{what}: {e}") from None
+
+
 def _stage_link_input(urls, output_dir, output_format):
     """A temporary-link job (lib/sas_mode.py): check both links, prove the
     output one works, then copy the customer's unencrypted data into data/."""
@@ -459,14 +489,9 @@ def _stage_link_input(urls, output_dir, output_format):
             raise ValueError(f"Data link rejected: {e}") from None
         source, etag, name = sas_mode.blob_url(source, entry.blob_name), entry.etag, entry.blob_name
 
-    try:
-        blob_folder.check_format(blob_folder.format_of(name), urls.get("inputFormat"))
-    except folder_bundle.FolderError as e:
-        raise ValueError(f"Data link rejected: {e}") from None
+    _check_type(name, urls.get("inputFormat"), "Data link rejected")
     filename = _input_filename(source, output_format)
-    ext = os.path.splitext(filename)[1].lower()
-    fmt = {".csv": "csv", ".json": "json", ".xlsx": "excel", ".xls": "excel",
-           ".dcm": "dicom"}.get(ext, output_format)
+    fmt = _staged_format(filename, output_format)
     os.makedirs(output_dir, exist_ok=True)
     path = os.path.join(output_dir, filename)
     size = sas_mode.download(
@@ -478,13 +503,7 @@ def _stage_link_input(urls, output_dir, output_format):
         os.unlink(path)
         raise ValueError(f"the file behind the data link is not a {fmt.upper()} file. "
                          "Encrypted files cannot be used with a temporary link.")
-    if fmt in ("csv", "json", "excel") and P3DX_SDK.current_application() == "skald":
-        try:
-            _, section = folder_bundle.load_section(config.paths.tee_input_config)
-            folder_bundle.check_table_matches(path, fmt, section)
-        except folder_bundle.FolderError as e:
-            os.unlink(path)
-            raise ValueError(f"Data link rejected: {e}") from None
+    _check_columns(path, fmt, "Data link rejected")
     P3DX_SDK.set_link_input([name])
     print(f"Temporary-link input staged: {size} bytes")
 
@@ -534,7 +553,7 @@ def fetch_and_decrypt_tee():
         return
 
     if blob_folder.is_folder_url(dataset_url):
-        _stage_cloud_folder(dataset_url, keyvault_url, output_dir)
+        _stage_cloud_folder(dataset_url, keyvault_url, output_dir, expected=urls.get("inputFormat"))
         return
 
     print("=" * 60)
@@ -542,6 +561,12 @@ def fetch_and_decrypt_tee():
     print("=" * 60)
     print(f"Blob URL: {dataset_url.split('?')[0]}")
     print(f"Key Vault URL: {keyvault_url.split('?')[0]}")
+
+    # Sent only when the user configured the job from an uploaded sample. Jobs
+    # without it (built-in samples, scripts, an older page) are not compared.
+    expected = urls.get("inputFormat")
+    filename = _input_filename(dataset_url, output_format)
+    _check_type(filename, expected, "Input rejected")
 
     # Download encrypted blob
     print("\nDownloading encrypted dataset from blob storage...")
@@ -553,7 +578,6 @@ def fetch_and_decrypt_tee():
     fernet_key = fetch_fernet_key_from_kv(keyvault_url)
     print("Fernet key retrieved successfully")
 
-    filename = _input_filename(dataset_url, output_format)
     output_path = os.path.join(output_dir, filename)
     
     # Decrypt file
@@ -563,6 +587,8 @@ def fetch_and_decrypt_tee():
 
     # Cleanup temporary encrypted file
     os.remove(encrypted_path)
+    if expected:
+        _check_columns(output_path, _staged_format(filename, output_format), "Input rejected")
     print("\n" + "=" * 60)
     print("Data fetch and decryption completed successfully")
     print("=" * 60)

@@ -492,7 +492,7 @@ def check_table_matches(path: str, fmt: str, section: dict) -> None:
         elif fmt == "json":
             columns = _json_array_keys(path)
         elif path.lower().endswith(".xls"):
-            raise FolderError("old .xls workbooks cannot be used with a link. Save it as .xlsx")
+            raise FolderError("old .xls workbooks cannot be compared with the sample. Save it as .xlsx")
         else:
             with open(path, "rb") as f:
                 columns = _load_excel_member(f, os.path.basename(path), _parse_sheet_joins(section)).columns

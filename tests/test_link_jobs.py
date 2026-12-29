@@ -15,6 +15,7 @@ import unittest
 from unittest import mock
 
 import yaml
+from cryptography.fernet import Fernet
 
 from tests.test_folder_upload import DICOM, PNG, SdkFolderCase, skald_section
 
@@ -397,6 +398,43 @@ class Folders(LinkJob):
         with self.assertRaisesRegex(ValueError, "too large for this machine: 200.0 GB"):
             self.fd.fetch_and_decrypt_tee()
         self.assertEqual(self.azure.gets(), [])
+
+
+class EncryptedCloudFile(LinkJob):
+    """Not a link job: our own storage and Key Vault. Compared with the sample
+    only when the page sent the sample's type."""
+
+    TWO = {"data_type": "t", "t": {"insensitive_columns": ["id"], "suppress": ["name"]}}
+
+    def fetch(self, name, body, sample):
+        self.job("skald", "/x", self.TWO)
+        with open(config.get_path("decrypted_urls"), "w") as f:
+            json.dump({"blobUrl": f"{ACCOUNT}/data/{name}", "keyVaultUrl": "https://kv.vault.azure.net/secrets/k",
+                       "outputContainerUrl": f"{ACCOUNT}/results", **({"inputFormat": sample} if sample else {})}, f)
+        key = Fernet.generate_key()
+
+        def download(url, path):
+            with open(path, "wb") as f:
+                f.write(Fernet(key).encrypt(body))
+        with mock.patch.object(self.fd, "download_blob", side_effect=download) as self.dl, \
+                mock.patch.object(self.fd, "fetch_fernet_key_from_kv", return_value=key):
+            self.fd.fetch_and_decrypt_tee()
+
+    def test_a_matching_file(self):
+        self.fetch("a.csv.enc", b"id,name\n1,x\n", "csv")
+        self.assertEqual(os.listdir(self.data), ["a.csv"])
+
+    def test_other_columns_or_type_are_refused(self):
+        with self.assertRaisesRegex(ValueError, "Input rejected.*not in the sample: 'phone'"):
+            self.fetch("a.csv.enc", b"id,name,phone\n1,x,2\n", "csv")
+        self.assertEqual(os.listdir(self.data), [])
+        with self.assertRaisesRegex(ValueError, "the data is json but the uploaded sample was csv"):
+            self.fetch("a.json.enc", b"[]", "csv")
+        self.dl.assert_not_called()
+
+    def test_a_job_that_names_no_sample_is_unchanged(self):
+        self.fetch("a.csv.enc", b"id,name,phone\n1,x,2\n", None)
+        self.assertEqual(os.listdir(self.data), ["a.csv"])
 
 
 class Failures(LinkJob):
