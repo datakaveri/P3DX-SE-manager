@@ -126,7 +126,12 @@ class LinkJob(SdkFolderCase):
         return address, log.getvalue()
 
     def results(self):
-        return {n[len(JOB) + 1:] for c, n in self.azure.blobs if c == "results"} - {"_started.txt"}
+        return {n[len(JOB) + 1:] for c, n in self.azure.blobs if c == "results"} - {
+            "_started.txt", "logs/input_files.txt"}
+
+    def read_report(self):
+        listed = self.azure.read("results", f"{JOB}/logs/input_files.txt").decode().split("\n")[:-1]
+        return self.status["outputs"]["customer_storage"]["input"], listed
 
     def out_file(self, name, body="x"):
         path = os.path.join(self.out, name)
@@ -246,6 +251,42 @@ class Folders(LinkJob):
         self.assertEqual(self.seen, ["data.csv"])
         self.assertIn("generalized.csv", self.results())
 
+    def test_one_file_from_a_container_link(self):
+        self.azure.put("data", "sub/only.csv", b"id\n1\n")
+        self.azure.put("data", "notes.pdf", b"%PDF")
+        self.job("skald", "", EveryApplication.CSV)
+        self.run_job(self.skald(("generalized.csv", "id\n1\n")))
+        self.assertEqual(self.seen, ["only.csv"])
+        self.assertEqual(self.read_report(), ({"files": 1}, ["sub/only.csv"]))
+
+    def test_one_file_expected_but_several_found(self):
+        for name in ("a.csv", "b.csv", "x/c.csv", "x/d.csv"):
+            self.azure.put("data", name, b"id\n1\n")
+        self.job("skald", "", EveryApplication.CSV)
+        with self.assertRaisesRegex(ValueError, r"holds 4 files \('a.csv', 'b.csv', 'x/c.csv', \.\.\.\).*A folder"):
+            self.fd.fetch_and_decrypt_tee()
+        self.assertEqual(self.azure.gets(), [])
+
+    def test_container_link_without_a_usable_file_or_without_list(self):
+        self.azure.put("data", "scan.dcm", DICOM)
+        self.job("skald", "", EveryApplication.CSV)
+        with self.assertRaisesRegex(ValueError, "no file this job can read"):
+            self.fd.fetch_and_decrypt_tee()
+        self.job("skald", "", EveryApplication.CSV, read=READ.replace("sp=rl", "sp=r"))
+        with self.assertRaisesRegex(ValueError, "does not allow listing") as ctx:
+            self.fd.fetch_and_decrypt_tee()
+        self.assertNotIn("SECRET", str(ctx.exception))
+
+    def test_a_folder_reports_what_it_read_and_identical_files(self):
+        self.azure.put("data", "a.csv", b"id\n1\n2\n")
+        self.azure.put("data", "copy/a.csv", b"id\n1\n2\n")
+        self.azure.put("data", "copy/b.csv", b"id\n3\n4\n")
+        self.job("skald", "/", EveryApplication.CSV)
+        self.run_job(self.skald(("generalized.csv", "id\n1\n")))
+        report, names = self.read_report()
+        self.assertEqual(report, {"files": 3, "records": 6, "identical_files": 1})
+        self.assertEqual(sorted(names), ["a.csv", "copy/a.csv", "copy/b.csv"])
+
     def test_a_folder_with_encrypted_columns(self):
         self.azure.put("data", "a.csv", b"id,phone,email\n1,2,x\n")
         self.azure.put("data", "sub/b.csv", b"id,phone,email\n2,3,y\n")
@@ -259,7 +300,7 @@ class Folders(LinkJob):
         self.azure.put("data", "a.csv", b"id,ward\n1,W1\n")
         self.job("skald", "/", {"data_type": "t", "t": {
             "insensitive_columns": ["id"], "encrypt": [{"phone": {"format_preserving": False}}]}})
-        with self.assertRaisesRegex(ValueError, "never mentions.*ward"):
+        with self.assertRaisesRegex(ValueError, "never mentions.*ward.*first in 'a.csv'"):
             self.fd.fetch_and_decrypt_tee()
 
     def test_a_dicom_folder_file_by_file(self):

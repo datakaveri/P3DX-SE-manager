@@ -638,7 +638,7 @@ def combine_tabular(members, fmt: str, section: dict, out_path: str,
     configured = configured_columns(section)
     sheet_joins = _parse_sheet_joins(section) if fmt == "excel" else []
 
-    columns, seen = [], set()
+    columns, seen = [], {}               # seen: column -> first member with it
     missing_qi = defaultdict(list)       # column -> member paths lacking it
     files = 0
     spool = _Spool(os.path.join(spool_dir, ".folder-records.spool"))
@@ -646,7 +646,7 @@ def combine_tabular(members, fmt: str, section: dict, out_path: str,
     def note_columns(cols):
         for c in cols:
             if c not in seen:
-                seen.add(c)
+                seen[c] = name
                 columns.append(c)
 
     def check_record(name, keys, value_of):
@@ -707,9 +707,10 @@ def combine_tabular(members, fmt: str, section: dict, out_path: str,
         if unknown:
             raise FolderError(
                 "the folder has column(s) the configuration never mentions: "
-                f"{unknown}. The files may have changed after they were selected, "
-                "or a workbook differs from the sample. Every column needs a "
-                "technique or an explicit 'insensitive' choice."
+                f"{unknown} (first in '{_printable(seen[unknown[0]])}'). The files may have "
+                "changed after they were selected, or a file differs from the sample. "
+                "Every column needs a technique or an explicit 'insensitive' choice. "
+                "If the folder holds different tables, run one job per table."
             )
         if missing_qi:
             detail = "; ".join(

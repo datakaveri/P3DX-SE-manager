@@ -330,6 +330,8 @@ def _stage_cloud_folder(dataset_url, keyvault_url, output_dir, plain=False):
                 get_members(), output_dir)
         except folder_bundle.FolderError as e:
             raise ValueError(f"Cloud folder rejected: {e}") from None
+        if plain:
+            P3DX_SDK.set_link_input([e.member_name for e in plan.entries], identical=plan.identical)
         print(f"Cloud folder staged: {staged.files_total} FHIR Bundle file(s) under "
               f"'{data_type}' -> {output_dir}")
         return
@@ -342,6 +344,8 @@ def _stage_cloud_folder(dataset_url, keyvault_url, output_dir, plain=False):
             plan.fmt, section, dest_path, spool_dir=output_dir)
     except folder_bundle.FolderError as e:
         raise ValueError(f"Cloud folder rejected: {e}") from None
+    if plain:
+        P3DX_SDK.set_link_input([e.member_name for e in plan.entries], result.records_in, plan.identical)
     print(f"Cloud folder staged: {result.files_total} file(s), {result.records_in} "
           f"record(s) combined under '{data_type}' -> {dest_path}")
 
@@ -429,7 +433,7 @@ def _stage_link_input(urls, output_dir, output_format):
     """A temporary-link job (lib/sas_mode.py): check both links, prove the
     output one works, then copy the customer's unencrypted data into data/."""
     import P3DX_SDK
-    from lib import blob_folder, sas_mode
+    from lib import blob_folder, folder_bundle, sas_mode
     from lib.direct_upload import head_matches_format
     from lib.output_stream import BlobHttp
 
@@ -444,6 +448,15 @@ def _stage_link_input(urls, output_dir, output_format):
         _stage_cloud_folder(source, None, output_dir, plain=True)
         return
 
+    etag, name = None, "/".join(unquote(urlparse(source).path).split("/")[2:])
+    if not name:
+        # "One file" with a link to the whole container: find the file.
+        try:
+            entry = blob_folder.only_file(http, source, P3DX_SDK.current_application())
+        except folder_bundle.FolderError as e:
+            raise ValueError(f"Data link rejected: {e}") from None
+        source, etag, name = sas_mode.blob_url(source, entry.blob_name), entry.etag, entry.blob_name
+
     filename = _input_filename(source, output_format)
     ext = os.path.splitext(filename)[1].lower()
     fmt = {".csv": "csv", ".json": "json", ".xlsx": "excel", ".xls": "excel",
@@ -451,13 +464,15 @@ def _stage_link_input(urls, output_dir, output_format):
     os.makedirs(output_dir, exist_ok=True)
     path = os.path.join(output_dir, filename)
     size = sas_mode.download(
-        http, source, path, on_size=lambda n: sas_mode.require_disk(output_dir, n, fmt))
+        http, source, path, etag=etag,
+        on_size=lambda n: sas_mode.require_disk(output_dir, n, fmt))
     with open(path, "rb") as f:
         head = f.read(512)
     if not head_matches_format(head, fmt):
         os.unlink(path)
         raise ValueError(f"the file behind the data link is not a {fmt.upper()} file. "
                          "Encrypted files cannot be used with a temporary link.")
+    P3DX_SDK.set_link_input([name])
     print(f"Temporary-link input staged: {size} bytes")
 
 

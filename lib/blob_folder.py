@@ -25,6 +25,7 @@ would be refused against a 300 MB cap.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import os
 import posixpath
@@ -270,6 +271,9 @@ class FolderPlan:
     #: member_name -> True when its format was presumed (no recognised
     #: extension) and must be confirmed by content after decryption.
     presumed: set = field(default_factory=set)
+    #: How many files are byte-for-byte copies of an earlier one. Filled in by
+    #: plain_members as the files are read.
+    identical: int = 0
 
     @property
     def files_total(self) -> int:
@@ -350,12 +354,44 @@ def list_and_plan(http: BlobHttp, url: str, application: Optional[str],
     return plan_folder(folder, entries, application, plain)
 
 
+def only_file(http: BlobHttp, url: str, application: Optional[str]) -> BlobEntry:
+    """The one file a whole-container link stands for, when the user chose "one
+    file". Several files are refused by name: picking one of them would be a
+    guess about whose data gets released."""
+    parts = urllib.parse.urlsplit(url)
+    if "l" not in urllib.parse.parse_qs(parts.query).get("sp", [""])[0]:
+        raise FolderError("the link names a container, not a file, and does not allow listing. "
+                          "Link to one file, or add the List permission")
+    folder = parse_folder_url(
+        urllib.parse.urlunsplit(parts._replace(path=parts.path.rstrip("/") + "/")), allow_container=True)
+    allowed = FORMATS_BY_APPLICATION.get(application or "")
+
+    def usable(entry):
+        fmt = format_of(entry.member_name)
+        if fmt is None:
+            return allowed == ("dicom",)
+        return allowed is None or fmt in allowed
+
+    found = [e for e in list_folder(http, folder, None) if usable(e)]
+    if not found:
+        raise FolderError("the container has no file this job can read")
+    if len(found) > 1:
+        names = ", ".join(f"'{_printable(e.member_name)}'" for e in found[:3])
+        raise FolderError(
+            f"the container holds {len(found):,} files ({names}{', ...' if len(found) > 3 else ''}) "
+            f"and one file was expected. Choose 'A folder' to use them all, or link to one file")
+    return found[0]
+
+
 def plain_members(plan: FolderPlan, http: BlobHttp, spool_dir: str,
                   head_matches: Callable[[bytes, str], bool]) -> Iterator[Member]:
     """members() for a temporary-link folder: nothing to decrypt, and each file
     goes through disk instead of memory because it can be any size. The spool
     file is unlinked as soon as it is open, so it goes when the member does."""
     from lib import sas_mode
+
+    # Only files of equal size can be copies of each other, so only those are hashed.
+    sizes, seen = Counter(e.size for e in plan.entries), set()
 
     def opener(entry: BlobEntry, path: str):
         def open_member():
@@ -373,6 +409,14 @@ def plain_members(plan: FolderPlan, http: BlobHttp, spool_dir: str,
                 if entry.member_name in plan.presumed:
                     raise MemberFailure("has no recognised extension and is not a DICOM file")
                 raise MemberFailure(f"does not match the folder's format '{plan.fmt}'")
+            if sizes[entry.size] > 1:
+                digest = hashlib.sha256()
+                for block in iter(lambda: fh.read(1 << 20), b""):
+                    digest.update(block)
+                fh.seek(0)
+                if digest.digest() in seen:
+                    plan.identical += 1
+                seen.add(digest.digest())
             return fh
         return open_member
 

@@ -2248,9 +2248,26 @@ def set_cloud_folder(state):
 def reset_folder_state():
     """Forget any folder state from an earlier run in this process (the
     /run/*_pipeline re-runs share it)."""
-    global _cloud_folder, _folder_output_result
+    global _cloud_folder, _folder_output_result, _link_input
     _cloud_folder = None
     _folder_output_result = None
+    _link_input = None
+
+
+#: What a temporary-link job read: {"names": [...], "report": {...}}.
+_link_input = None
+
+
+def set_link_input(names, records=None, identical=0):
+    """Names go to the customer's own storage only; the status carries counts,
+    because a file name can itself name a person."""
+    global _link_input
+    report = {"files": len(names)}
+    if records is not None:
+        report["records"] = records
+    if identical:
+        report["identical_files"] = identical
+    _link_input = {"names": list(names), "report": report}
 
 
 def _run_cloud_folder_per_file(state):
@@ -3810,6 +3827,8 @@ def _write_link_status(address, files, replace_with=None):
     if not isinstance(outputs, dict):
         outputs = status["outputs"] = {}
     outputs["customer_storage"] = {"folder": address, "files": files}
+    if _link_input is not None:
+        outputs["customer_storage"]["input"] = _link_input["report"]
     os.makedirs(os.path.dirname(status_path), exist_ok=True)
     try:
         if os.path.exists(status_path):
@@ -3912,6 +3931,14 @@ def _upload_to_customer_storage(output_dir, urls):
             json.dump(answer, f, indent=2)
         try:
             folder.put("result.json", path)
+        finally:
+            os.unlink(path)
+    if _link_input is not None:
+        path = _link_ram_dir() + ".inputs"
+        with open(path, "w", encoding="utf-8") as f:
+            f.writelines(n.replace("\n", " ") + "\n" for n in _link_input["names"])
+        try:
+            folder.put("logs/input_files.txt", path)
         finally:
             os.unlink(path)
     # Logs and keys first, results last: a result in the folder means the
