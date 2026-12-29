@@ -314,6 +314,7 @@ class Folders(LinkJob):
             "keys/1_anonymised.dcm/input/keystore/fpe.json",
             "keys/s/2_anonymised.dcm/input/keystore/fpe.json"})
         self.assertEqual(self.status["outputs"]["folder"]["files_failed"], 1)
+        self.assertEqual(self.status["outputs"]["customer_storage"]["input"], {"files": 3})
 
     def test_no_fixed_limits_but_the_disk_is_checked_before_any_download(self):
         self.azure.put("data", "a.csv", b"id\n1\n", size=200 * sas_mode.GB)
