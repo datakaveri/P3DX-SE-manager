@@ -263,7 +263,7 @@ class Folders(LinkJob):
         for name in ("a.csv", "b.csv", "x/c.csv", "x/d.csv"):
             self.azure.put("data", name, b"id\n1\n")
         self.job("skald", "", EveryApplication.CSV)
-        with self.assertRaisesRegex(ValueError, r"holds 4 files \('a.csv', 'b.csv', 'x/c.csv', \.\.\.\).*A folder"):
+        with self.assertRaisesRegex(ValueError, r"holds 4 files \('a.csv', 'b.csv', 'x/c.csv', \.\.\.\).*Folder"):
             self.fd.fetch_and_decrypt_tee()
         self.assertEqual(self.azure.gets(), [])
 

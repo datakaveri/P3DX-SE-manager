@@ -379,7 +379,7 @@ def only_file(http: BlobHttp, url: str, application: Optional[str]) -> BlobEntry
         names = ", ".join(f"'{_printable(e.member_name)}'" for e in found[:3])
         raise FolderError(
             f"the container holds {len(found):,} files ({names}{', ...' if len(found) > 3 else ''}) "
-            f"and one file was expected. Choose 'A folder' to use them all, or link to one file")
+            f"and one file was expected. Choose 'Folder' on the Data step to use them all, or link to one file")
     return found[0]
 
 
