@@ -226,7 +226,8 @@ def decrypt_bundle(bundle_path: str, private_key_path: "str | bytes", output_dir
                     encrypted_token = encrypted_urls[url_type]
                     decrypted_url = decrypt_fernet_token(encrypted_token, fernet_key).decode('utf-8')
                     decrypted_urls[url_type] = decrypted_url
-                    print(f"  {url_type}: {decrypted_url}")
+                    # Never the query: it can be a working access token.
+                    print(f"  {url_type}: {decrypted_url.split('?')[0]}")
                 except Exception as e:
                     raise ValueError(f"Failed to decrypt {url_type}: {e}")
         
@@ -248,7 +249,7 @@ def decrypt_bundle(bundle_path: str, private_key_path: "str | bytes", output_dir
     if decrypted_urls:
         print(f"\n  Decrypted URLs:")
         for url_type, url in decrypted_urls.items():
-            print(f"    {url_type}: {url}")
+            print(f"    {url_type}: {url.split('?')[0]}")
     print("="*60)
     
     return {

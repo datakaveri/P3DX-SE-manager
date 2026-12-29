@@ -102,11 +102,15 @@ class BlobHttp:
     def request(self, method: str, url: str, *, headers=None, data=None,
                 timeout=(10, 300), stream=False):
         h = {"x-ms-version": _X_MS_VERSION, "x-ms-date": formatdate(usegmt=True)}
-        if not has_sas(url):
+        extra = {}
+        if has_sas(url):
+            # A user-supplied link: never let its host send us anywhere else.
+            extra["allow_redirects"] = False
+        else:
             h["Authorization"] = f"Bearer {self._bearer()}"
         h.update(headers or {})
         return self.session.request(method, url, headers=h, data=data,
-                                    timeout=timeout, stream=stream)
+                                    timeout=timeout, stream=stream, **extra)
 
 
 def has_sas(url: str) -> bool:
@@ -140,20 +144,28 @@ class BlockBlobUploader:
         self.http = http
         self.url = url
 
-    def put_block(self, block_id: str, data: bytes) -> None:
-        resp = self.http.request("PUT", _with_query(self.url, {"comp": "block", "blockid": block_id}),
+    def send_block(self, block_id: str, data: bytes):
+        """Put Block, returning the response for the caller to judge."""
+        return self.http.request("PUT", _with_query(self.url, {"comp": "block", "blockid": block_id}),
                                  headers={"Content-Length": str(len(data))}, data=data)
+
+    def put_block(self, block_id: str, data: bytes) -> None:
+        resp = self.send_block(block_id, data)
         if resp.status_code != 201:
             raise RuntimeError(f"Put Block failed: HTTP {resp.status_code}")
 
-    def commit(self, block_ids: list, content_type: str = "application/octet-stream") -> None:
+    def send_commit(self, block_ids: list, content_type: str = "application/octet-stream"):
+        """Put Block List, returning the response for the caller to judge."""
         body = ('<?xml version="1.0" encoding="utf-8"?><BlockList>'
                 + "".join(f"<Latest>{b}</Latest>" for b in block_ids)
                 + "</BlockList>").encode("utf-8")
-        resp = self.http.request("PUT", _with_query(self.url, {"comp": "blocklist"}),
+        return self.http.request("PUT", _with_query(self.url, {"comp": "blocklist"}),
                                  headers={"Content-Length": str(len(body)),
                                           "x-ms-blob-content-type": content_type},
                                  data=body)
+
+    def commit(self, block_ids: list, content_type: str = "application/octet-stream") -> None:
+        resp = self.send_commit(block_ids, content_type)
         if resp.status_code != 201:
             raise RuntimeError(f"Put Block List failed: HTTP {resp.status_code}")
 

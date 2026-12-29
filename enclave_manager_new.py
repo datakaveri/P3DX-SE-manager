@@ -1238,7 +1238,8 @@ def _run_pipeline_background(job_id: str, username: str, blob_url: str,
         if urls_path.exists():
             with open(urls_path) as f:
                 urls = json.load(f)
-            container = urls.get("outputContainerUrl", "").rstrip("/")
+            # Without any query: this goes into the audit log.
+            container = urls.get("outputContainerUrl", "").split("?")[0].rstrip("/")
             output_blob_url = f"{container}/pipeline.log.enc" if container else ""
 
         duration_ms = int((time.time() - t0) * 1000)
@@ -1257,8 +1258,9 @@ def _run_pipeline_background(job_id: str, username: str, blob_url: str,
 
     except Exception as exc:
         duration_ms = int((time.time() - t0) * 1000)
-        print(f"Pipeline {technique} job {job_id} failed after {duration_ms}ms: {exc}")
-        traceback.print_exc()
+        from lib.sas_mode import scrub
+        print(f"Pipeline {technique} job {job_id} failed after {duration_ms}ms: {scrub(exc)}")
+        print(scrub(traceback.format_exc()))
         immudb_client.write_run_fail(
             job_id=job_id,
             username=username,
@@ -1267,7 +1269,7 @@ def _run_pipeline_background(job_id: str, username: str, blob_url: str,
             run_config=run_config,
             session_id=session_id,
             started_at=started_at,
-            error_message=str(exc),
+            error_message=scrub(exc),
         )
 
 

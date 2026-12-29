@@ -37,6 +37,7 @@ class FakeAzure:
         self.store_dir = store_dir
         self.page_size = page_size
         self.refuse_listing = None   # e.g. (403, "AuthorizationPermissionMismatch")
+        self.fail_next = []          # statuses to answer the next requests with
         self._etags = itertools.count(1)
 
     # ── fixture helpers ──────────────────────────────────────────────────
@@ -74,7 +75,8 @@ class FakeAzure:
 
     # ── the session interface BlobHttp uses ──────────────────────────────
 
-    def request(self, method, url, headers=None, data=None, timeout=None, stream=False):
+    def request(self, method, url, headers=None, data=None, timeout=None, stream=False,
+                allow_redirects=True):
         parts = urllib.parse.urlsplit(url)
         assert parts.hostname == self.host, parts.hostname
         query = {k: v[0] for k, v in urllib.parse.parse_qs(parts.query).items()}
@@ -86,6 +88,12 @@ class FakeAzure:
             assert headers.get("Authorization", "").startswith("Bearer "), "no credential sent"
         else:
             assert "Authorization" not in headers, "a SAS request must not also carry a token"
+            assert allow_redirects is False, "a SAS request must not follow redirects"
+            refused = self._refuse_sas(method, query)
+            if refused:
+                return refused
+        if self.fail_next:
+            return Response(self.fail_next.pop(0))
 
         if method == "GET" and query.get("comp") == "list":
             return self._list(container, query)
@@ -96,6 +104,17 @@ class FakeAzure:
         if method == "PUT" and query.get("comp") == "blocklist":
             return self._commit(container, name, data)
         return Response(400)
+
+    def _refuse_sas(self, method, query):
+        def no(code):
+            return Response(403, f"<Error><Code>{code}</Code></Error>".encode(),
+                            {"x-ms-error-code": code})
+        if query.get("se", "9999") < "2027":
+            return no("AuthenticationFailed")
+        need = "w" if method == "PUT" else ("l" if query.get("comp") == "list" else "r")
+        if "sp" in query and need not in query["sp"]:
+            return no("AuthorizationPermissionMismatch")
+        return None
 
     def _list(self, container, query):
         if self.refuse_listing:
@@ -126,7 +145,15 @@ class FakeAzure:
             return Response(404)
         if headers.get("If-Match") and headers["If-Match"] != blob["etag"]:
             return Response(412)
-        return Response(200, self.read(container, name), {"ETag": blob["etag"]})
+        data = self.read(container, name)
+        if headers.get("Range"):
+            first, last = (int(n) for n in headers["Range"][len("bytes="):].split("-"))
+            if first >= len(data):
+                return Response(416)
+            part = data[first:last + 1]
+            return Response(206, part, {"ETag": blob["etag"], "Content-Range":
+                                        f"bytes {first}-{first + len(part) - 1}/{len(data)}"})
+        return Response(200, data, {"ETag": blob["etag"]})
 
     def _put_block(self, container, name, block_id, data):
         base64.b64decode(block_id, validate=True)

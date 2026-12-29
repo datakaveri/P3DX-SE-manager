@@ -4,6 +4,7 @@ import sys
 import traceback
 import P3DX_SDK
 from lib.config import config
+from lib.sas_mode import scrub
 
 # Force unbuffered output for live logging
 sys.stdout.reconfigure(line_buffering=True)
@@ -226,6 +227,7 @@ def main():
     # process, and a job whose completion is never reported sits RUNNING until
     # the middleware's stall timer reaps it — turning a successful run into a
     # failed one from the user's point of view.
+    P3DX_SDK.finish_link_job()
     P3DX_SDK.report_job_complete(job_id, output_url=output_url)
     P3DX_SDK.restart_enclave_manager()
 
@@ -235,12 +237,15 @@ if __name__ == "__main__":
         main()
     except KeyboardInterrupt:
         print("\n\nDeployment interrupted by user", flush=True)
+        P3DX_SDK.finish_link_job()
         P3DX_SDK.report_job_complete(get_job_id(), error="deployment interrupted")
         P3DX_SDK.restart_enclave_manager()
         exit(1)
     except Exception as e:
-        print(f"\n\nERROR: {e}", flush=True)
-        traceback.print_exc()
+        # A requests error quotes its URL, which can hold a working SAS.
+        print(f"\n\nERROR: {scrub(e)}", flush=True)
+        print(scrub(traceback.format_exc()), flush=True)
+        P3DX_SDK.finish_link_job()
         # Report the failure rather than letting the scheduler infer it from
         # silence: a reported failure requeues immediately, silence costs a full
         # stall window first.

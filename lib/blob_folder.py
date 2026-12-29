@@ -26,6 +26,7 @@ would be refused against a 300 MB cap.
 from __future__ import annotations
 
 import io
+import os
 import posixpath
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -99,7 +100,9 @@ class FolderUrl:
     has_sas: bool
 
 
-def parse_folder_url(url: str) -> FolderUrl:
+def parse_folder_url(url: str, allow_container: bool = False) -> FolderUrl:
+    """`allow_container` (temporary-link jobs) also accepts a whole container:
+    one path segment, listed with an empty prefix."""
     parts = urllib.parse.urlsplit(url)
     if parts.scheme != "https":
         raise FolderError("the folder URL must use https")
@@ -107,7 +110,7 @@ def parse_folder_url(url: str) -> FolderUrl:
     if not host.endswith(".blob.core.windows.net"):
         raise FolderError("the folder URL must be an Azure Blob Storage URL")
     segments = [urllib.parse.unquote(s) for s in parts.path.split("/")[1:-1]]
-    if len(segments) < 2 or not all(segments):
+    if len(segments) < (1 if allow_container else 2) or not all(segments):
         raise FolderError(
             "the folder URL must name a folder below the container, ending in '/' "
             "(https://<account>.blob.core.windows.net/<container>/<folder>/)"
@@ -120,7 +123,8 @@ def parse_folder_url(url: str) -> FolderUrl:
         check_sas(query)
     container_url = urllib.parse.urlunsplit(
         (parts.scheme, parts.netloc, "/" + urllib.parse.quote(segments[0]), parts.query, ""))
-    return FolderUrl(container_url, "/".join(segments[1:]) + "/", segments[-1], has_sas)
+    prefix = "/".join(segments[1:]) + "/" if len(segments) > 1 else ""
+    return FolderUrl(container_url, prefix, segments[-1], has_sas)
 
 
 def check_sas(query: dict) -> None:
@@ -188,9 +192,10 @@ def _azure_error_code(resp) -> str:
         return ""
 
 
-def list_folder(http: BlobHttp, folder: FolderUrl) -> list:
+def list_folder(http: BlobHttp, folder: FolderUrl,
+                max_files: Optional[int] = MAX_FOLDER_FILES) -> list:
     """Flat listing of every blob under the prefix, filtered and frozen. Stops
-    as soon as the member count passes MAX_FOLDER_FILES."""
+    as soon as the member count passes `max_files` (None: no limit)."""
     entries, seen, marker = [], set(), ""
     while True:
         params = {"restype": "container", "comp": "list", "prefix": folder.prefix,
@@ -242,8 +247,8 @@ def list_folder(http: BlobHttp, folder: FolderUrl) -> list:
                 raise FolderError(f"folder member '{_printable(member)}' appears twice")
             seen.add(member)
             entries.append(BlobEntry(name, member, size, _quoted(etag)))
-            if len(entries) > MAX_FOLDER_FILES:
-                raise FolderError(f"the folder has more than {MAX_FOLDER_FILES:,} files")
+            if max_files is not None and len(entries) > max_files:
+                raise FolderError(f"the folder has more than {max_files:,} files")
 
         marker = root.findtext("NextMarker") or ""
         if not marker:
@@ -275,7 +280,8 @@ def format_of(member_name: str) -> Optional[str]:
     return _FORMAT_BY_EXTENSION.get(posixpath.splitext(member_name)[1].lower())
 
 
-def plan_folder(folder: FolderUrl, entries: list, application: Optional[str]) -> FolderPlan:
+def plan_folder(folder: FolderUrl, entries: list, application: Optional[str],
+                plain: bool = False) -> FolderPlan:
     """Decide the folder's one format and check every limit, without reading
     any member.
 
@@ -311,6 +317,13 @@ def plan_folder(folder: FolderUrl, entries: list, application: Optional[str]) ->
             f"{', '.join(allowed)}"
         )
 
+    if plain:
+        # A temporary-link folder: the listed sizes ARE the real sizes, and no
+        # upload transport is involved, so no fixed cap applies. The caller
+        # checks the size against this machine's disk.
+        return FolderPlan(folder, fmt, mode_for(fmt), list(entries),
+                          sum(e.size for e in entries), set(unknown))
+
     per_member_cap = MAX_TOTAL_BYTES_BY_FORMAT[fmt]
     folder_cap = MAX_FOLDER_BYTES_BY_FORMAT[fmt]
     total = 0
@@ -330,9 +343,41 @@ def plan_folder(folder: FolderUrl, entries: list, application: Optional[str]) ->
     return FolderPlan(folder, fmt, mode_for(fmt), list(entries), total, set(unknown))
 
 
-def list_and_plan(http: BlobHttp, url: str, application: Optional[str]) -> FolderPlan:
-    folder = parse_folder_url(url)
-    return plan_folder(folder, list_folder(http, folder), application)
+def list_and_plan(http: BlobHttp, url: str, application: Optional[str],
+                  plain: bool = False) -> FolderPlan:
+    folder = parse_folder_url(url, allow_container=plain)
+    entries = list_folder(http, folder, None if plain else MAX_FOLDER_FILES)
+    return plan_folder(folder, entries, application, plain)
+
+
+def plain_members(plan: FolderPlan, http: BlobHttp, spool_dir: str,
+                  head_matches: Callable[[bytes, str], bool]) -> Iterator[Member]:
+    """members() for a temporary-link folder: nothing to decrypt, and each file
+    goes through disk instead of memory because it can be any size. The spool
+    file is unlinked as soon as it is open, so it goes when the member does."""
+    from lib import sas_mode
+
+    def opener(entry: BlobEntry, path: str):
+        def open_member():
+            try:
+                sas_mode.download(http, blob_url(plan.folder.container_url, entry.blob_name),
+                                  path, etag=entry.etag, what="folder file")
+            except sas_mode.LinkError as exc:
+                raise MemberFailure(str(exc)) from None
+            fh = open(path, "rb")
+            os.unlink(path)
+            head = fh.read(512)
+            fh.seek(0)
+            if not head_matches(head, plan.fmt):
+                fh.close()
+                if entry.member_name in plan.presumed:
+                    raise MemberFailure("has no recognised extension and is not a DICOM file")
+                raise MemberFailure(f"does not match the folder's format '{plan.fmt}'")
+            return fh
+        return open_member
+
+    for entry in plan.entries:
+        yield Member(entry.member_name, opener(entry, os.path.join(spool_dir, ".link-member")))
 
 
 # --------------------------------------------------------------------------- #

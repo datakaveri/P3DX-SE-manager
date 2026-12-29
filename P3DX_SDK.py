@@ -806,7 +806,8 @@ def report_job_complete(job_id, output_url=None, error=None):
               flush=True)
         return
 
-    payload = {"error": error} if error else {"output_url": output_url}
+    from lib.sas_mode import scrub
+    payload = {"error": scrub(error)} if error else {"output_url": output_url}
 
     # Attach this run's status.json.
     #
@@ -1962,8 +1963,14 @@ def run_docker_containers():
     once per member instead. Everything else, including a tabular folder —
     already combined into one input by then — runs once.
     """
+    link_urls = _link_urls()
+    if link_urls is not None:
+        prepare_link_compose()
     if _cloud_folder is not None and _cloud_folder["plan"].mode == "per_file":
-        _run_cloud_folder_per_file(_cloud_folder)
+        if link_urls is not None:
+            _run_link_folder_per_file(_cloud_folder, link_urls["outputContainerUrl"])
+        else:
+            _run_cloud_folder_per_file(_cloud_folder)
         return
     folder = _pending_per_file_folder()
     if folder is not None:
@@ -3215,7 +3222,7 @@ def _upload_dicom_output(fetch_data, output_dir, container_base_url, urls):
             upload_src = src_path
 
         blob_url = f"{container_base_url}/{upload_name}"
-        print(f"Uploading {upload_name} to {blob_url}...")
+        print(f"Uploading {upload_name} to {blob_url.split('?')[0]}...")
         fetch_data.upload_blob(blob_url, upload_src)
         if output_crypto is not None or encrypt_output:
             os.remove(upload_src)
@@ -3346,7 +3353,7 @@ def write_kmeans_plot_containers(fetch_data, output_dir, container_base_url, *,
             pass
 
         blob_url = f"{container_base_url}/{upload_name}"
-        print(f"Uploading {upload_name} to {blob_url}...", flush=True)
+        print(f"Uploading {upload_name} to {blob_url.split('?')[0]}...", flush=True)
         try:
             fetch_data.upload_blob(blob_url, staged)
         finally:
@@ -3585,7 +3592,7 @@ def _upload_image_output(fetch_data, output_dir, container_base_url, urls):
             f.write(encrypted_data)
 
     blob_url = f"{container_base_url}/{upload_name}"
-    print(f"Uploading {upload_name} to {blob_url}...")
+    print(f"Uploading {upload_name} to {blob_url.split('?')[0]}...")
     fetch_data.upload_blob(blob_url, upload_src)
     os.remove(upload_src)
 
@@ -3600,6 +3607,334 @@ def _upload_image_output(fetch_data, output_dir, container_base_url, urls):
     _write_image_status(blob_url, os.path.basename(src_path), plaintext_bytes, run_config, manifest)
     print("Image output stored to blob; status written")
     return blob_url
+
+
+# ---------------------------------------------------------------------------
+# Temporary-link jobs: results into the customer's own storage (lib/sas_mode.py)
+# ---------------------------------------------------------------------------
+#
+# Layout, under one folder per job so repeated jobs never overwrite each other:
+#
+#   <job>/<result files>          what the run produced, not encrypted
+#   <job>/logs/...                pipeline.log and the run's diagnostics
+#   <job>/keys/...                salts, token vaults and encryption keys
+#
+# The keys folder is there because the data owner asked to hold them: they are
+# the owner's own data's keys, and nobody else gets a copy. Everything else the
+# enclave withholds elsewhere stays withheld here: the original DICOM, PHI
+# audits, and free text that has not been through SKALD.
+
+#: Where a link job's /app/keys is mounted from. tmpfs, so keys stay in RAM.
+_LINK_KEYS_DIRNAME = "link-keys"
+#: MemAvailable shown to SKALD, which sizes its chunks at 20% of it. SKALD needs
+#: several times a chunk's size in RAM, and without a limit it takes 10M rows at
+#: a time whatever the machine has, which 8 GB cannot hold.
+_LINK_SKALD_MEMORY = 1536 * 1024 * 1024
+
+
+def _link_urls():
+    """This run's URLs when it is a temporary-link job, else None."""
+    from lib import sas_mode
+    try:
+        with open(config.get_path('decrypted_urls')) as f:
+            urls = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return urls if sas_mode.is_sas_mode(urls) else None
+
+
+def customer_folder():
+    """The folder this job writes to under the customer's output link."""
+    run_id = (_get_output_crypto() or {}).get("run_id")
+    if not isinstance(run_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", run_id):
+        raise RuntimeError("This job carries no usable job id, so its results have no folder name.")
+    return run_id
+
+
+def _link_ram_dir():
+    base = next((d for d in (getattr(config.paths, "scratch_dir", None), "/enclave/scratch", "/dev/shm")
+                 if d and os.path.isdir(d)), None)
+    if base is None:
+        raise RuntimeError("No memory-backed directory is available for key material.")
+    return os.path.join(base, _LINK_KEYS_DIRNAME)
+
+
+def prepare_link_compose(compose_file=None):
+    """Give SKALD's /app/keys a directory this side can read, in RAM, and a
+    memory figure to size its chunks by. The image is untouched and has already
+    been measured; only this run's local copy of the compose file changes."""
+    compose_file = compose_file or config.get_path('docker_compose')
+    with open(compose_file) as f:
+        doc = yaml.safe_load(f) or {}
+    ram_dir = _link_ram_dir()
+    keys_dir = os.path.join(ram_dir, "keys")
+    shutil.rmtree(ram_dir, ignore_errors=True)
+    os.makedirs(keys_dir, mode=0o700)
+
+    meminfo = os.path.join(ram_dir, "meminfo")
+    with open("/proc/meminfo") as f:
+        lines = f.readlines()
+    with open(meminfo, "w") as f:
+        for line in lines:
+            if line.startswith("MemAvailable:"):
+                limit = min(int(line.split()[1]), _LINK_SKALD_MEMORY // 1024)
+                line = f"MemAvailable:   {limit} kB\n"
+            f.write(line)
+
+    fta_service = getattr(config.free_text_anonymization, 'compose_service', 'skald-fta')
+    for name, svc in (doc.get("services") or {}).items():
+        if name == fta_service or not isinstance(svc, dict):
+            continue
+        tmpfs = svc.get("tmpfs") or []
+        tmpfs = [tmpfs] if isinstance(tmpfs, str) else tmpfs
+        tmpfs = [t for t in tmpfs if str(t).split(":")[0].rstrip("/") != "/app/keys"]
+        if tmpfs:
+            svc["tmpfs"] = tmpfs
+        else:
+            svc.pop("tmpfs", None)
+        volumes = [v for v in (svc.get("volumes") or [])
+                   if not (isinstance(v, str) and v.split(":")[1:2] in (["/app/keys"], ["/proc/meminfo"]))]
+        svc["volumes"] = volumes + [f"{keys_dir}:/app/keys"]
+        if current_application() == "skald":
+            svc["volumes"].append(f"{meminfo}:/proc/meminfo:ro")
+    with open(compose_file, "w") as f:
+        yaml.safe_dump(doc, f, sort_keys=False)
+
+
+def _walk_files(directory):
+    for root, dirs, files in os.walk(directory):
+        dirs.sort()
+        for name in sorted(files):
+            path = os.path.join(root, name)
+            if not os.path.islink(path):
+                yield os.path.relpath(path, directory), path
+
+
+def _link_side_files(output_dir):
+    """[(name under the job folder, path)] for the logs and keys of a run."""
+    found = {}
+    for name in sorted({"pipeline.log"} | _KNOWN_DIAGNOSTIC_ARTIFACTS):
+        path = os.path.join(output_dir, name)
+        if os.path.isfile(path) and not os.path.islink(path):
+            found[f"logs/{name}"] = path
+    for name in sorted(_KNOWN_KEY_MATERIAL):
+        path = os.path.join(output_dir, name)
+        if os.path.isfile(path) and not os.path.islink(path):
+            found[f"keys/{name}"] = path
+    # DICOM keeps its keys and token vault in keystore/ folders.
+    for root, dirs, _ in os.walk(output_dir):
+        for d in [d for d in dirs if d.lower() == "keystore"]:
+            store = os.path.join(root, d)
+            for rel, path in _walk_files(store):
+                found[os.path.join("keys", os.path.relpath(store, output_dir), rel)] = path
+        dirs[:] = sorted(d for d in dirs if d.lower() != "keystore")
+    try:
+        keys_dir = os.path.join(_link_ram_dir(), "keys")
+    except RuntimeError:
+        keys_dir = None
+    if keys_dir and os.path.isdir(keys_dir):
+        for rel, path in _walk_files(keys_dir):
+            found[f"keys/{rel}"] = path
+    return list(found.items())
+
+
+class _CustomerFolder:
+    """Uploads into <output link>/<job>/, remembering names for the status."""
+
+    def __init__(self, container_url):
+        from lib import sas_mode
+        from lib.output_stream import BlobHttp
+        self._sas = sas_mode
+        self._http = BlobHttp()    # no token provider: only the link can be used
+        self._container = sas_mode.require_blob_url(container_url, "output link")
+        self._folder = customer_folder()
+        self.address = sas_mode.bare_url(
+            sas_mode.blob_url(self._container, self._folder)) + "/"
+        self.files = 0
+
+    def put(self, name, path):
+        ext = os.path.splitext(name)[1].lower()
+        content_type = _IMAGE_CONTENT_TYPES.get(ext) or {
+            ".csv": "text/csv", ".json": "application/json", ".log": "text/plain",
+            ".txt": "text/plain", ".dcm": "application/dicom", ".png": "image/png",
+            ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        }.get(ext, "application/octet-stream")
+        url = self._sas.upload(self._http, self._container, f"{self._folder}/{name}", path, content_type)
+        self.files += 1
+        print(f"Written to the customer's storage: {url}", flush=True)
+        return url
+
+
+class _CustomerFolderSink:
+    """The run_per_file sink for a DICOM/image folder: each result is written
+    as its own file, with that file's own keys and logs, before the next runs."""
+
+    def __init__(self, folder, output_dir):
+        self._folder, self._output_dir = folder, output_dir
+
+    def add_file(self, arcname, path):
+        self._folder.put(arcname, path)
+        for name, side in _link_side_files(self._output_dir):
+            kind, _, rest = name.partition("/")
+            self._folder.put(f"{kind}/{arcname}/{rest}", side)
+
+    def close(self, manifest_name, manifest):
+        path = os.path.join(_link_ram_dir() + ".manifest")
+        with open(path, "wb") as f:
+            f.write(manifest)
+        try:
+            self._folder.put(manifest_name, path)
+        finally:
+            os.unlink(path)
+        return self._folder.address
+
+    def abort(self):
+        pass    # finished files stay: they are complete, de-identified results
+
+
+def _write_link_status(address, files, replace_with=None):
+    """Add where the results went to status.json, keeping the application's own
+    report (preview rows, statistics, a DP answer) beside it."""
+    status_path = config.get_path('status')
+    status = replace_with
+    if status is None:
+        try:
+            with open(status_path) as f:
+                status = json.load(f)
+        except (OSError, ValueError):
+            status = {}
+        if not isinstance(status, dict):
+            status = {}
+    status.setdefault("status", "success")
+    outputs = status.get("outputs")
+    if not isinstance(outputs, dict):
+        outputs = status["outputs"] = {}
+    outputs["customer_storage"] = {"folder": address, "files": files}
+    os.makedirs(os.path.dirname(status_path), exist_ok=True)
+    try:
+        if os.path.exists(status_path):
+            os.remove(status_path)   # may be root-owned; see _write_dicom_status
+    except OSError:
+        pass
+    with open(status_path, "w") as f:
+        json.dump(status, f, indent=2)
+    try:
+        os.chmod(status_path, 0o644)
+    except OSError:
+        pass
+
+
+def _run_link_folder_per_file(state, container_url):
+    """_run_cloud_folder_per_file for a temporary-link folder."""
+    global _folder_output_result
+    from lib import folder_bundle
+    plan = state["plan"]
+    folder = _CustomerFolder(container_url)
+    process, cleanup = _per_file_workspace(plan.fmt)
+    manifest, address = folder_bundle.run_per_file(
+        state["plain_members"](), plan.fmt,
+        _CustomerFolderSink(folder, config.paths.tee_output), process, cleanup)
+    print(f"Cloud folder: {manifest['files_succeeded']} succeeded, "
+          f"{manifest['files_failed']} failed", flush=True)
+    _folder_output_result = {"outputBlobUrl": address}
+    _write_link_status(address, folder.files, replace_with={
+        "status": "success",
+        "application": "skald-dicom" if plan.fmt == "dicom" else "skald-image",
+        "outputs": {"folder": folder_bundle.folder_status(
+            "per_file", manifest["files_total"], files_succeeded=manifest["files_succeeded"],
+            files_failed=manifest["files_failed"])},
+    })
+
+
+def _upload_to_customer_storage(output_dir, urls):
+    """Write a link job's results, logs and keys to the customer's storage and
+    return the job folder's address, never with the link's token.
+
+    Results are picked by the same allow-list rules as a browser upload, not by
+    "everything in output/": an unexpected file must fail the job rather than
+    land, readable, in someone's storage."""
+    if _cloud_folder is not None and _cloud_folder["plan"].mode == "per_file":
+        if _folder_output_result is None:
+            raise RuntimeError("The folder finished without writing its results.")
+        return _folder_output_result["outputBlobUrl"]
+
+    status_path = config.get_path('status')
+    try:
+        with open(status_path) as f:
+            status = json.load(f)
+    except (OSError, ValueError):
+        status = None
+    if isinstance(status, dict):
+        if status.get("status") == "error":
+            raise RuntimeError(_describe_pipeline_status(status_path))
+        if status.get("phase") == "awaiting_pass2":
+            print("Two-pass k-anon pass 1: parameter grid only, nothing to write", flush=True)
+            return None
+
+    fmt = _get_fetch_data().read_output_format()
+    replace_with, answer = None, None
+    if fmt == "dicom":
+        found = _find_deidentified_outputs(output_dir)
+        results = [(f"{os.path.basename(os.path.dirname(p)) or 'output'}_deidentified.dcm", p)
+                   for p in found]
+        replace_with = {"status": "success", "application": "skald-dicom", "outputs": {
+            "dicom": {"manifest": _read_stripped_manifest(output_dir)}}}
+    elif fmt == "image":
+        found = _find_image_outputs(output_dir)
+        if len(found) != 1:
+            raise RuntimeError(f"Expected exactly one redacted image, found {len(found)}.")
+        results = [(os.path.basename(found[0]), found[0])]
+        replace_with = {"status": "success", "application": "skald-image", "outputs": {
+            "image": {"filename": os.path.basename(found[0]),
+                      "bytes": os.path.getsize(found[0])}}}
+    else:
+        nested = nested_json_outputs(output_dir, status)
+        if nested is not None:
+            # Each document as its own file: an archive would need the whole
+            # result on disk a second time.
+            results = [(f"documents/{os.path.basename(p)}", p) for p in nested.documents]
+            if nested.census:
+                results.append((os.path.basename(nested.census), nested.census))
+        elif _is_query_only_run(output_dir, status_path, status):
+            results, answer = [], _app_query_result(status)
+        else:
+            path = resolve_tabular_output_path(output_dir, status_path, fmt)
+            results = [(os.path.basename(path), path)]
+        results += [(name, os.path.join(output_dir, name)) for name in _KMEANS_PLOT_FILES
+                    if os.path.isfile(os.path.join(output_dir, name))]
+    if not results and answer is None:
+        raise FileNotFoundError("The run produced no result to write.")
+
+    folder = _CustomerFolder(urls["outputContainerUrl"])
+    if answer is not None:
+        path = _link_ram_dir() + ".answer"
+        with open(path, "w") as f:
+            json.dump(answer, f, indent=2)
+        try:
+            folder.put("result.json", path)
+        finally:
+            os.unlink(path)
+    # Logs and keys first, results last: a result in the folder means the
+    # folder is complete.
+    for name, path in _link_side_files(output_dir) + results:
+        folder.put(name, path)
+    _write_link_status(folder.address, folder.files, replace_with)
+    return folder.address
+
+
+def finish_link_job():
+    """Remove a temporary-link job's links, input and keys from this machine,
+    whether it succeeded or not. Other jobs keep today's behaviour (cleared
+    when the next job starts); the /run re-runs depend on it. Never raises."""
+    try:
+        if _link_urls() is None:
+            return
+        os.remove(config.get_path('decrypted_urls'))
+        _clear_directory(config.paths.tee_input_data)
+        shutil.rmtree(_link_ram_dir(), ignore_errors=True)
+        print("Temporary links, input data and keys removed from this machine", flush=True)
+    except Exception as e:
+        print(f"Could not finish cleaning up the link job: {type(e).__name__}", flush=True)
 
 
 def blob_output_files(output_dir, status_path):
@@ -3678,6 +4013,12 @@ def encrypt_and_upload_output(config_path="DPconfig.json"):
     except Exception as e:
         print(f"Output column renames not applied: {e}")
 
+    # Temporary links: plain results into the customer's own storage. After the
+    # renames above, so what lands there carries them too.
+    from lib import sas_mode
+    if sas_mode.is_sas_mode(urls):
+        return _upload_to_customer_storage(output_dir, urls)
+
     # Direct-upload mode short-circuits ALL format-based branching below: the
     # output must go through the browser-held output key regardless of
     # whether the underlying dataset was csv/json/excel/dicom, so this check
@@ -3748,7 +4089,7 @@ def encrypt_and_upload_output(config_path="DPconfig.json"):
             f.write(encrypted_data)
         
         upload_blob_url = f"{container_base_url}/{encrypted_filename}"
-        print(f"Uploading to blob storage: {upload_blob_url}...")
+        print(f"Uploading to blob storage: {upload_blob_url.split('?')[0]}...")
         
         try:
             fetch_data.upload_blob(upload_blob_url, temp_encrypted)

@@ -8,7 +8,7 @@ import sys
 import traceback
 from pathlib import Path
 from email.utils import formatdate
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 import requests
 
 _parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -264,7 +264,7 @@ def _stage_folder_input(scratch_path, scratch_dir, upload_id, meta, fmt, output_
           f"record(s) combined under '{data_type}' -> {dest_path}")
 
 
-def _stage_cloud_folder(dataset_url, keyvault_url, output_dir):
+def _stage_cloud_folder(dataset_url, keyvault_url, output_dir, plain=False):
     """Blob mode, with a folder URL (lib/blob_folder.py): list the prefix once,
     check every limit from the listing, then
 
@@ -274,6 +274,9 @@ def _stage_cloud_folder(dataset_url, keyvault_url, output_dir):
     - dicom/image: stage nothing. The frozen plan and the decrypt function are
       handed to P3DX_SDK, whose per-file loop downloads each member only when
       it reaches it.
+
+    `plain` is a temporary-link folder (lib/sas_mode.py): the files are not
+    encrypted, the link is the only credential, and the disk is the only limit.
     """
     import P3DX_SDK
     from lib import blob_folder, folder_bundle
@@ -284,26 +287,47 @@ def _stage_cloud_folder(dataset_url, keyvault_url, output_dir):
     if application == "dp":
         raise ValueError(blob_folder.DP_REJECTION)
 
-    http = BlobHttp(token_provider=lambda: get_mi_token(config.azure.storage_resource))
+    if plain:
+        http = BlobHttp()    # no token provider: only links can be used
+    else:
+        http = BlobHttp(token_provider=lambda: get_mi_token(config.azure.storage_resource))
     try:
-        plan = blob_folder.list_and_plan(http, dataset_url, application)
+        plan = blob_folder.list_and_plan(http, dataset_url, application, plain=plain)
     except folder_bundle.FolderError as e:
         raise ValueError(f"Cloud folder rejected: {e}") from None
     print(f"Cloud folder: {plan.files_total} {plan.fmt} file(s) under "
           f"'{plan.folder.prefix}', ~{plan.estimated_bytes // (1024 * 1024)} MB, mode {plan.mode}")
 
-    cipher = create_fernet_cipher(fetch_fernet_key_from_kv(keyvault_url))
+    if plain:
+        from lib import sas_mode
+        spool_dir = os.path.dirname(output_dir)
+        per_file = plan.mode != folder_bundle.MODE_JOINT
+        sas_mode.require_disk(
+            spool_dir, max(e.size for e in plan.entries) if per_file else plan.estimated_bytes,
+            plan.fmt)
 
-    if plan.mode != folder_bundle.MODE_JOINT:
-        P3DX_SDK.set_cloud_folder({"plan": plan, "http": http, "decrypt": cipher.decrypt})
-        return
+        def get_members():
+            return blob_folder.plain_members(plan, http, spool_dir, head_matches_format)
+
+        if per_file:
+            P3DX_SDK.set_cloud_folder({"plan": plan, "http": http, "plain_members": get_members})
+            return
+    else:
+        cipher = create_fernet_cipher(fetch_fernet_key_from_kv(keyvault_url))
+
+        def get_members():
+            return blob_folder.members(plan, http, cipher.decrypt, head_matches_format)
+
+        if plan.mode != folder_bundle.MODE_JOINT:
+            P3DX_SDK.set_cloud_folder({"plan": plan, "http": http, "decrypt": cipher.decrypt})
+            return
 
     data_type, section = folder_bundle.load_section(config.paths.tee_input_config)
     if plan.fmt == "json" and folder_bundle.is_fhir_section(section):
         # A folder of FHIR Bundles: one file per Bundle, not one combined file.
         try:
             staged = folder_bundle.stage_fhir_bundles(
-                blob_folder.members(plan, http, cipher.decrypt, head_matches_format), output_dir)
+                get_members(), output_dir)
         except folder_bundle.FolderError as e:
             raise ValueError(f"Cloud folder rejected: {e}") from None
         print(f"Cloud folder staged: {staged.files_total} FHIR Bundle file(s) under "
@@ -314,7 +338,7 @@ def _stage_cloud_folder(dataset_url, keyvault_url, output_dir):
     dest_path = os.path.join(output_dir, plan.folder.name + ext)
     try:
         result = folder_bundle.combine_tabular(
-            blob_folder.members(plan, http, cipher.decrypt, head_matches_format),
+            get_members(),
             plan.fmt, section, dest_path, spool_dir=output_dir)
     except folder_bundle.FolderError as e:
         raise ValueError(f"Cloud folder rejected: {e}") from None
@@ -375,6 +399,68 @@ def _validate_and_normalize_image_config():
         os.chmod(cfg_path, 0o600)
 
 
+def _input_filename(dataset_url, output_format):
+    """The name the input gets in data/, from the blob's own name."""
+    # Parse path only, ignoring any query string.
+    filename = os.path.basename(unquote(urlparse(dataset_url).path))
+    if filename.endswith(".enc"):
+        filename = filename[:-4]
+    # Preserve whatever extension the blob name already carries (e.g.
+    # "healthcare_multi.xlsx.enc" -> "healthcare_multi.xlsx") — SKALD picks its
+    # reader purely from the extension, so overwriting a real .xlsx/.json with
+    # .csv hands the binary/JSON bytes to the CSV reader and it fails on the
+    # first non-UTF-8 byte. Only fall back to a format-appropriate extension
+    # when the blob name carries none at all (legacy blobs named e.g. just
+    # "dataset.enc"). DICOM input must stay .dcm so the container reads it as
+    # an image, not a CSV. skald-image input must keep an image extension so
+    # the container's `ext` allow-list picks it up from input_dir.
+    if output_format == "dicom":
+        if not filename.endswith(".dcm"):
+            filename += ".dcm"
+    elif output_format == "image":
+        if not filename.lower().endswith(_IMAGE_INPUT_EXTENSIONS):
+            filename += ".png"
+    elif not filename.lower().endswith((".csv", ".json", ".xlsx", ".xls")):
+        filename += _FORMAT_EXTENSIONS.get(output_format, ".csv")
+    return filename
+
+
+def _stage_link_input(urls, output_dir, output_format):
+    """A temporary-link job (lib/sas_mode.py): check both links, prove the
+    output one works, then copy the customer's unencrypted data into data/."""
+    import P3DX_SDK
+    from lib import blob_folder, sas_mode
+    from lib.direct_upload import head_matches_format
+    from lib.output_stream import BlobHttp
+
+    source = sas_mode.require_blob_url(urls["blobUrl"], "data link")
+    target = sas_mode.require_blob_url(urls.get("outputContainerUrl"), "output link")
+    http = BlobHttp()    # no token provider: only links can be used
+    print(f"Temporary-link input: {sas_mode.bare_url(source)}")
+    print(f"Temporary-link output: {sas_mode.bare_url(target)}")
+    sas_mode.check_writable(http, target, P3DX_SDK.customer_folder())
+
+    if blob_folder.is_folder_url(source):
+        _stage_cloud_folder(source, None, output_dir, plain=True)
+        return
+
+    filename = _input_filename(source, output_format)
+    ext = os.path.splitext(filename)[1].lower()
+    fmt = {".csv": "csv", ".json": "json", ".xlsx": "excel", ".xls": "excel",
+           ".dcm": "dicom"}.get(ext, output_format)
+    os.makedirs(output_dir, exist_ok=True)
+    path = os.path.join(output_dir, filename)
+    size = sas_mode.download(
+        http, source, path, on_size=lambda n: sas_mode.require_disk(output_dir, n, fmt))
+    with open(path, "rb") as f:
+        head = f.read(512)
+    if not head_matches_format(head, fmt):
+        os.unlink(path)
+        raise ValueError(f"the file behind the data link is not a {fmt.upper()} file. "
+                         "Encrypted files cannot be used with a temporary link.")
+    print(f"Temporary-link input staged: {size} bytes")
+
+
 def fetch_and_decrypt_tee():
     """Fetch encrypted data from Azure Blob Storage and decrypt using Key Vault secret."""
     encrypted_path = os.path.join(config.paths.tee_input_data, "dataset.enc")
@@ -414,7 +500,11 @@ def fetch_and_decrypt_tee():
               "skipping Azure Blob download and Key Vault fetch entirely")
         return
 
-    from lib import blob_folder
+    from lib import blob_folder, sas_mode
+    if sas_mode.is_sas_mode(urls):
+        _stage_link_input(urls, output_dir, output_format)
+        return
+
     if blob_folder.is_folder_url(dataset_url):
         _stage_cloud_folder(dataset_url, keyvault_url, output_dir)
         return
@@ -422,8 +512,8 @@ def fetch_and_decrypt_tee():
     print("=" * 60)
     print("Fetching and Decrypting Data (TEE + Managed Identity)")
     print("=" * 60)
-    print(f"Blob URL: {dataset_url}")
-    print(f"Key Vault URL: {keyvault_url}")
+    print(f"Blob URL: {dataset_url.split('?')[0]}")
+    print(f"Key Vault URL: {keyvault_url.split('?')[0]}")
 
     # Download encrypted blob
     print("\nDownloading encrypted dataset from blob storage...")
@@ -435,28 +525,7 @@ def fetch_and_decrypt_tee():
     fernet_key = fetch_fernet_key_from_kv(keyvault_url)
     print("Fernet key retrieved successfully")
 
-    # Determine output filename (parse path only, ignoring any query string)
-    filename = os.path.basename(urlparse(dataset_url).path)
-    if filename.endswith(".enc"):
-        filename = filename[:-4]
-    # Preserve whatever extension the blob name already carries (e.g.
-    # "healthcare_multi.xlsx.enc" -> "healthcare_multi.xlsx") — SKALD picks its
-    # reader purely from the extension, so overwriting a real .xlsx/.json with
-    # .csv hands the binary/JSON bytes to the CSV reader and it fails on the
-    # first non-UTF-8 byte. Only fall back to a format-appropriate extension
-    # when the blob name carries none at all (legacy blobs named e.g. just
-    # "dataset.enc"). DICOM input must stay .dcm so the container reads it as
-    # an image, not a CSV. skald-image input must keep an image extension so
-    # the container's `ext` allow-list picks it up from input_dir.
-    if output_format == "dicom":
-        if not filename.endswith(".dcm"):
-            filename += ".dcm"
-    elif output_format == "image":
-        if not filename.lower().endswith(_IMAGE_INPUT_EXTENSIONS):
-            filename += ".png"
-    elif not filename.lower().endswith((".csv", ".json", ".xlsx", ".xls")):
-        filename += _FORMAT_EXTENSIONS.get(output_format, ".csv")
-
+    filename = _input_filename(dataset_url, output_format)
     output_path = os.path.join(output_dir, filename)
     
     # Decrypt file
@@ -481,8 +550,9 @@ if __name__ == '__main__':
     try:
         fetch_and_decrypt_tee()
     except Exception as e:
-        print(f"\nERROR: {e}")
-        traceback.print_exc()
+        from lib.sas_mode import scrub
+        print(f"\nERROR: {scrub(e)}")
+        print(scrub(traceback.format_exc()))
         exit(1)
 
 
