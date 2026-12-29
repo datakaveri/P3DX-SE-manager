@@ -2258,7 +2258,7 @@ def reset_folder_state():
 _link_input = None
 
 
-def set_link_input(names, records=None, identical=0):
+def set_link_input(names, records=None, identical=0, ignored=0):
     """Names go to the customer's own storage only; the status carries counts,
     because a file name can itself name a person."""
     global _link_input
@@ -2267,6 +2267,8 @@ def set_link_input(names, records=None, identical=0):
         report["records"] = records
     if identical:
         report["identical_files"] = identical
+    if ignored:
+        report["ignored_files"] = ignored
     _link_input = {"names": list(names), "report": report}
 
 
@@ -3856,7 +3858,7 @@ def _run_link_folder_per_file(state, container_url):
     print(f"Cloud folder: {manifest['files_succeeded']} succeeded, "
           f"{manifest['files_failed']} failed", flush=True)
     _folder_output_result = {"outputBlobUrl": address}
-    set_link_input([e.member_name for e in plan.entries])
+    set_link_input([e.member_name for e in plan.entries], ignored=plan.ignored)
     _write_link_status(address, folder.files, replace_with={
         "status": "success",
         "application": "skald-dicom" if plan.fmt == "dicom" else "skald-image",

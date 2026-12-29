@@ -32,7 +32,7 @@ import posixpath
 import urllib.parse
 import xml.etree.ElementTree as ET
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable, Iterator, Optional
 
 from enclave.enclave_direct_upload import (
@@ -194,9 +194,12 @@ def _azure_error_code(resp) -> str:
 
 
 def list_folder(http: BlobHttp, folder: FolderUrl,
-                max_files: Optional[int] = MAX_FOLDER_FILES) -> list:
+                max_files: Optional[int] = MAX_FOLDER_FILES,
+                top_dirs: Optional[set] = None) -> list:
     """Flat listing of every blob under the prefix, filtered and frozen. Stops
-    as soon as the member count passes `max_files` (None: no limit)."""
+    as soon as the member count passes `max_files` (None: no limit).
+    `top_dirs` collects the names of the folders directly below the prefix,
+    including empty ones where Azure keeps a marker for them."""
     entries, seen, marker = [], set(), ""
     while True:
         params = {"restype": "container", "comp": "list", "prefix": folder.prefix,
@@ -236,6 +239,11 @@ def list_folder(http: BlobHttp, folder: FolderUrl,
                 name.endswith("/") or resource_type == "directory"
                 or (meta is not None and (meta.findtext("hdi_isfolder") or "").lower() == "true")
             )
+            if top_dirs is not None and name.startswith(folder.prefix):
+                rest = name[len(folder.prefix):]
+                top, slash, _ = rest.partition("/")
+                if top and (slash or is_dir_marker) and not _is_clutter(rest.rstrip("/")):
+                    top_dirs.add(top)
             if not name.startswith(folder.prefix) or is_dir_marker or size <= 0:
                 continue
             member = name[len(folder.prefix):]
@@ -274,6 +282,8 @@ class FolderPlan:
     #: How many files are byte-for-byte copies of an earlier one. Filled in by
     #: plain_members as the files are read.
     identical: int = 0
+    #: Loose files beside the one folder of a container link, left unread.
+    ignored: int = 0
 
     @property
     def files_total(self) -> int:
@@ -295,7 +305,7 @@ def plan_folder(folder: FolderUrl, entries: list, application: Optional[str],
     where DICOM is what the folder holds, confirmed after decryption, and
     refused up front anywhere else, rather than downloaded to be refused."""
     if not entries:
-        raise FolderError("the folder is empty")
+        raise FolderError("the folder is empty" if folder.prefix else "the container has no files")
     allowed = FORMATS_BY_APPLICATION.get(application or "")
 
     known = {e.member_name: format_of(e.member_name) for e in entries}
@@ -348,16 +358,51 @@ def plan_folder(folder: FolderUrl, entries: list, application: Optional[str],
 
 
 def list_and_plan(http: BlobHttp, url: str, application: Optional[str],
-                  plain: bool = False) -> FolderPlan:
+                  plain: bool = False, expected: Optional[str] = None) -> FolderPlan:
     folder = parse_folder_url(url, allow_container=plain)
-    entries = list_folder(http, folder, None if plain else MAX_FOLDER_FILES)
-    return plan_folder(folder, entries, application, plain)
+    dirs: set = set()
+    entries = list_folder(http, folder, None if plain else MAX_FOLDER_FILES, dirs)
+    ignored = 0
+    if not folder.prefix and dirs:
+        folder, entries, ignored = _the_one_folder(folder, entries, dirs)
+    plan = plan_folder(folder, entries, application, plain)
+    check_format(plan.fmt, expected)
+    plan.ignored = ignored
+    return plan
+
+
+def _the_one_folder(container: FolderUrl, entries: list, dirs: set) -> tuple:
+    """A whole-container link in folder mode: its one folder is the input and
+    loose files beside it are ignored. Several folders are refused, because
+    which of them was meant is the user's to say."""
+    if len(dirs) > 1:
+        names = sorted(dirs)
+        shown = ", ".join(f"'{_printable(n)}'" for n in names[:3])
+        raise FolderError(
+            f"the container holds {len(dirs):,} folders ({shown}{', ...' if len(dirs) > 3 else ''}) "
+            f"and one was expected. Link to one folder: add its name to the link, before the '?'")
+    (name,) = dirs
+    prefix = name + "/"
+    inside = [replace(e, member_name=e.member_name[len(prefix):])
+              for e in entries if e.member_name.startswith(prefix)]
+    if not inside:
+        raise FolderError(f"the folder '{_printable(name)}' in the container has no files")
+    return FolderUrl(container.container_url, prefix, name, container.has_sas), inside, \
+        len(entries) - len(inside)
+
+
+def check_format(found: Optional[str], expected: Optional[str]) -> None:
+    """The configuration was made for the sample's file type."""
+    if expected and found and found != expected:
+        raise FolderError(f"the data is {found} but the uploaded sample was {expected}. "
+                          f"Use data of the same type as the sample")
 
 
 def only_file(http: BlobHttp, url: str, application: Optional[str]) -> BlobEntry:
     """The one file a whole-container link stands for, when the user chose "one
-    file". Several files are refused by name: picking one of them would be a
-    guess about whose data gets released."""
+    file". It may sit in a folder. Anything beside it is refused by name, even
+    a file of another type: picking one would be a guess about whose data gets
+    released."""
     parts = urllib.parse.urlsplit(url)
     if "l" not in urllib.parse.parse_qs(parts.query).get("sp", [""])[0]:
         raise FolderError("the link names a container, not a file, and does not allow listing. "
@@ -372,14 +417,16 @@ def only_file(http: BlobHttp, url: str, application: Optional[str]) -> BlobEntry
             return allowed == ("dicom",)
         return allowed is None or fmt in allowed
 
-    found = [e for e in list_folder(http, folder, None) if usable(e)]
+    found = list_folder(http, folder, None)
     if not found:
-        raise FolderError("the container has no file this job can read")
+        raise FolderError("the container has no files")
     if len(found) > 1:
         names = ", ".join(f"'{_printable(e.member_name)}'" for e in found[:3])
         raise FolderError(
             f"the container holds {len(found):,} files ({names}{', ...' if len(found) > 3 else ''}) "
             f"and one file was expected. Choose 'Folder' on the Data step to use them all, or link to one file")
+    if not usable(found[0]):
+        raise FolderError(f"'{_printable(found[0].member_name)}' is not a file this job can read")
     return found[0]
 
 

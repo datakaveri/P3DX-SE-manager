@@ -427,6 +427,97 @@ def configured_columns(section: dict) -> set:
     return cols
 
 
+def missing_columns(section: dict, columns) -> list:
+    """Configured columns the data lacks. Case is ignored: the UI lowercases
+    the keys of categorical_hierarchies."""
+    have = {c.lower() for c in columns}
+    return sorted(c for c in configured_columns(section) if c.lower() not in have)
+
+
+def _json_array_keys(path: str) -> list:
+    """The keys used by a JSON array of records, one record in memory at a
+    time. Anything else is refused, as SKALD refuses it for a flat table."""
+    decoder, keys, buf, pos = json.JSONDecoder(), {}, "", 0
+    with open(path, encoding="utf-8-sig") as f:
+        def more() -> bool:
+            nonlocal buf, pos
+            chunk = f.read(1 << 20)
+            buf, pos = buf[pos:] + chunk, 0
+            return bool(chunk)
+
+        def peek() -> str:
+            nonlocal pos
+            while True:
+                while pos < len(buf) and buf[pos] in " \t\r\n":
+                    pos += 1
+                if pos < len(buf):
+                    return buf[pos]
+                if not more():
+                    raise FolderError("the JSON file ends early")
+
+        if peek() != "[":
+            raise FolderError("the JSON file is not a list of records")
+        pos += 1
+        while peek() != "]":
+            while True:
+                try:
+                    record, end = decoder.raw_decode(buf, pos)
+                    break
+                except ValueError:
+                    # Cut off by the buffer, or not JSON at all: only the end
+                    # of the file tells the two apart.
+                    if not more():
+                        raise FolderError("the file is not valid JSON") from None
+            if not isinstance(record, dict):
+                raise FolderError("the JSON file is not a list of records")
+            keys.update(dict.fromkeys(record))
+            pos = end
+            if peek() == ",":
+                pos += 1
+            elif buf[pos] != "]":
+                raise FolderError("the file is not valid JSON")
+    return list(keys)
+
+
+def check_table_matches(path: str, fmt: str, section: dict) -> None:
+    """One table behind a temporary link against the configuration, which was
+    made from the sample. SKALD writes a column the configuration does not name
+    unchanged, so an unlisted one would be released as it is."""
+    if section.get("nested_json") or is_fhir_section(section):
+        return    # field rules with a default action, not a column list
+    try:
+        if fmt == "csv":
+            with open(path, encoding="utf-8-sig", newline="") as f:
+                columns = next(csv.reader(f), None) or []
+        elif fmt == "json":
+            columns = _json_array_keys(path)
+        elif path.lower().endswith(".xls"):
+            raise FolderError("old .xls workbooks cannot be used with a link. Save it as .xlsx")
+        else:
+            with open(path, "rb") as f:
+                columns = _load_excel_member(f, os.path.basename(path), _parse_sheet_joins(section)).columns
+    except UnicodeDecodeError:
+        raise FolderError("the file is not UTF-8 text") from None
+    except csv.Error:
+        raise FolderError("the file is not valid CSV") from None
+    if not columns:
+        raise FolderError("the file has no columns")
+    configured = configured_columns(section)
+    extra = [c for c in columns if c not in configured]
+    # A JSON record may leave a field out, so only a table must have them all.
+    missing = [] if fmt == "json" else missing_columns(section, columns)
+    if extra or missing:
+        raise FolderError(_mismatch("the file does not match the uploaded sample", extra, missing))
+
+
+def _mismatch(what: str, extra: list, missing: list) -> str:
+    def shown(cols):
+        return ", ".join(f"'{_printable(c)}'" for c in cols[:5]) + (", ..." if len(cols) > 5 else "")
+    parts = ([f"columns not in the sample: {shown(extra)}"] if extra else []) + \
+            ([f"columns missing: {shown(missing)}"] if missing else [])
+    return f"{what} ({'; '.join(parts)}). Use data with the same columns as the sample"
+
+
 def quasi_identifiers(section: dict) -> tuple:
     """({numerical column: 'int'|'float'}, {categorical column})."""
     numerical, categorical = {}, set()
@@ -614,7 +705,7 @@ class JointResult:
 
 
 def combine_tabular(members, fmt: str, section: dict, out_path: str,
-                    spool_dir: str) -> JointResult:
+                    spool_dir: str, same_columns: bool = False) -> JointResult:
     """Load every member with its format's loader, concatenate over the union
     of columns, and write ONE shuffled input file of the member format.
 
@@ -631,6 +722,10 @@ def combine_tabular(members, fmt: str, section: dict, out_path: str,
     names. Shuffling on the way in gives the output that same random order and
     works for every format, including a workbook, without re-reading SKALD's
     result. No source-file column is added at any stage.
+
+    `same_columns` (temporary-link jobs) also refuses a CSV or Excel file whose
+    columns differ from the first file's, instead of leaving blanks: nobody has
+    seen these files in the browser. JSON records may omit fields, as always.
     """
     fmt = fmt.lower()
     numerical, categorical = quasi_identifiers(section)
@@ -642,6 +737,22 @@ def combine_tabular(members, fmt: str, section: dict, out_path: str,
     missing_qi = defaultdict(list)       # column -> member paths lacking it
     files = 0
     spool = _Spool(os.path.join(spool_dir, ".folder-records.spool"))
+
+    first_columns = {}                  # {member name: its columns}, one entry
+
+    def check_same(cols):
+        if not first_columns:
+            first_columns[name] = set(cols)
+            return
+        (first, wanted), = first_columns.items()
+        if set(cols) != wanted:
+            missing, extra = sorted(wanted - set(cols)), sorted(set(cols) - wanted)
+            detail = "; ".join(t for t in (f"missing {missing}" if missing else "",
+                                           f"extra {extra}" if extra else "") if t)
+            raise FolderError(
+                f"'{_printable(name)}' does not have the same columns as '{_printable(first)}' "
+                f"({detail}). Every file must match the sample. If these are different tables, "
+                f"run one job per table")
 
     def note_columns(cols):
         for c in cols:
@@ -678,7 +789,11 @@ def combine_tabular(members, fmt: str, section: dict, out_path: str,
                         check_record(name, rec, lambda c, r=rec: _json_scalar_to_string(r[c]))
                         spool.add(rec)
                 elif fmt == "csv":
+                    checked = not same_columns
                     for header, row in _load_csv_member(fh, name):
+                        if not checked:
+                            check_same(header)
+                            checked = True
                         rec = dict(zip(header, row))
                         note_columns(header)
                         check_record(name, rec, rec.__getitem__)
@@ -690,6 +805,8 @@ def combine_tabular(members, fmt: str, section: dict, out_path: str,
                             f"folder member '{_printable(name)}' has a repeated column "
                             f"name after its sheets are joined"
                         )
+                    if same_columns:
+                        check_same(sheet.columns)
                     note_columns(sheet.columns)
                     if len(spool) + len(sheet.rows) > EXCEL_MAX_ROWS:
                         raise FolderError(
@@ -712,6 +829,9 @@ def combine_tabular(members, fmt: str, section: dict, out_path: str,
                 "Every column needs a technique or an explicit 'insensitive' choice. "
                 "If the folder holds different tables, run one job per table."
             )
+        lacking = missing_columns(section, columns) if same_columns and fmt != "json" else []
+        if lacking:
+            raise FolderError(_mismatch("the files do not match the uploaded sample", [], lacking))
         if missing_qi:
             detail = "; ".join(
                 f"'{col}' is missing from {len(paths)} file(s), first "

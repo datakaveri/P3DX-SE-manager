@@ -91,7 +91,7 @@ class LinkJob(SdkFolderCase):
             p.start()
             self.addCleanup(p.stop)
 
-    def job(self, app, path, cfg=None, read=READ, write=WRITE):
+    def job(self, app, path, cfg=None, read=READ, write=WRITE, sample=None):
         p = mock.patch.object(self.sdk, "_compose_url",
                               f"https://raw.githubusercontent.com/datakaveri/Docker-Compose/main/{app}/docker-compose.yml")
         p.start()
@@ -101,7 +101,8 @@ class LinkJob(SdkFolderCase):
                 json.dump(cfg, f)
         with open(config.get_path("decrypted_urls"), "w") as f:
             json.dump({"blobUrl": f"{ACCOUNT}/data{path}?{read}", "keyVaultUrl": "enclave://none",
-                       "outputContainerUrl": f"{ACCOUNT}/results?{write}"}, f)
+                       "outputContainerUrl": f"{ACCOUNT}/results?{write}",
+                       **({"inputFormat": sample} if sample else {})}, f)
 
     def run_job(self, app):
         """The deploy steps from fetch to clean-up; returns (address, log)."""
@@ -189,9 +190,9 @@ class EveryApplication(LinkJob):
             self.run_job(self.skald(("generalized.csv", "id\n1\n"), ("staged.csv", "raw"), ("audit.json", "raw")))
         self.assertEqual(self.results(), {"generalized.csv"} | self.SIDE)
 
-    def documents_run(self, mode, census):
+    def documents_run(self, mode, census, flag):
         self.azure.put("data", "a.json", b"[{}]")
-        self.job("skald", "/a.json", {"data_type": "v", "format": "json", "v": {}})
+        self.job("skald", "/a.json", {"data_type": "v", "format": "json", "v": {flag: True}})
         status = {"status": "success", "outputs": {
             "mode": mode, "output_directory": "./output/docs", "key_census": f"./output/docs/{census}"}}
         self.run_job(self.skald(("docs/a.json", "{}"), ("docs/b.json", "{}"),
@@ -199,10 +200,10 @@ class EveryApplication(LinkJob):
         self.assertEqual(self.results(), {"documents/a.json", "documents/b.json", census} | self.SIDE)
 
     def test_nested_json_documents(self):
-        self.documents_run("nested_json_deidentification", "nested_json_census.csv")
+        self.documents_run("nested_json_deidentification", "nested_json_census.csv", "nested_json")
 
     def test_fhir_documents(self):
-        self.documents_run("fhir_bundle_deidentification", "fhir_bundle_census.csv")
+        self.documents_run("fhir_bundle_deidentification", "fhir_bundle_census.csv", "fhir_bundle")
 
     def test_dp_answer_and_plots(self):
         self.azure.put("data", "a.csv", b"id\n1\n")
@@ -245,19 +246,93 @@ class EveryApplication(LinkJob):
 class Folders(LinkJob):
     def test_a_whole_container_of_tables(self):
         self.azure.put("data", "a.csv", b"id\n1\n")
-        self.azure.put("data", "sub/b.csv", b"id\n2\n")
-        self.job("skald", "/", EveryApplication.CSV)
+        self.azure.put("data", "b.csv", b"id\n2\n")
+        self.job("skald", "/", EveryApplication.CSV, sample="csv")
         self.run_job(self.skald(("generalized.csv", "id\n1\n")))
         self.assertEqual(self.seen, ["data.csv"])
         self.assertIn("generalized.csv", self.results())
+        self.assertEqual(self.read_report()[0], {"files": 2, "records": 2})
+
+    def refused(self, pattern, path="/", cfg=None, app="skald", **kw):
+        self.job(app, path, cfg or EveryApplication.CSV, **kw)
+        with self.assertRaisesRegex(ValueError, pattern):
+            self.fd.fetch_and_decrypt_tee()
+
+    def test_one_folder_is_read_and_loose_files_beside_it_ignored(self):
+        self.azure.put("data", "visits/a.csv", b"id\n1\n")
+        self.azure.put("data", "visits/2025/b.csv", b"id\n2\n")
+        self.azure.put("data", "readme.pdf", b"%PDF")
+        self.azure.put("data", "other.csv", b"ward\nW1\n")
+        self.job("skald", "/", EveryApplication.CSV, sample="csv")
+        self.run_job(self.skald(("generalized.csv", "id\n1\n2\n")))
+        self.assertEqual(self.read_report(), (
+            {"files": 2, "records": 2, "ignored_files": 2}, ["2025/b.csv", "a.csv"]))
+
+    def test_one_dicom_folder_file_by_file_from_a_container_link(self):
+        self.azure.put("data", "ct/s/2.dcm", DICOM + b"2")
+        self.azure.put("data", "notes.txt", b"x")
+        self.job("skald-dicom", "/", {"format": "dicom"}, sample="dicom")
+        self.run_job(self.fake_container)
+        self.assertIn("s/2_anonymised.dcm", self.results())
+        self.assertEqual(self.status["outputs"]["customer_storage"]["input"],
+                         {"files": 1, "ignored_files": 1})
+
+    def test_several_folders_are_refused_by_name(self):
+        for name in ("a/1.csv", "b/2.csv", "c.csv"):
+            self.azure.put("data", name, b"id\n1\n")
+        self.refused(r"holds 2 folders \('a', 'b'\) and one was expected")
+        self.assertEqual(self.azure.gets(), [])
+
+    def test_empty_folder_and_empty_container(self):
+        self.refused("the container has no files")
+        self.refused("the container has no files", path="")
+        self.azure.put("data", "visits", b"", meta={"hdi_isfolder": "true"})
+        self.refused("folder 'visits' in the container has no files")
+        self.azure.put("data", "loose.csv", b"id\n1\n")
+        self.refused("folder 'visits' in the container has no files")
+
+    def test_data_of_another_type_than_the_sample(self):
+        self.azure.put("data", "a.json", b"[]")
+        for path in ("/", "", "/a.json"):
+            self.refused("the data is json but the uploaded sample was csv", path=path, sample="csv")
+        self.azure.put("data", "scan.dcm", DICOM)
+        self.refused("mix|types")
+
+    def test_a_single_file_with_other_columns_than_the_sample(self):
+        two = {"data_type": "t", "t": {"insensitive_columns": ["id"], "suppress": ["name"]}}
+        self.azure.put("data", "a.csv", b"id,name,phone\n1,x,2\n")
+        self.refused(r"does not match the uploaded sample \(columns not in the sample: 'phone'\)", "/a.csv", two)
+        self.assertEqual(os.listdir(self.data), [], "nothing is left for the application to release")
+        self.azure.put("data", "a.csv", b"id\n1\n")
+        self.refused("columns missing: 'name'", "/a.csv", two)
+        self.refused("columns missing: 'name'", "/", two)
+        self.azure.put("data", "a.json", b'[{"id": 1}, {"id": 2, "phone": "]"}]')
+        self.refused("not in the sample: 'phone'", "/a.json", two)
+
+    def test_a_large_json_list_is_read_across_buffers(self):
+        path = os.path.join(self.dir, "big.json")
+        with open(path, "w") as f:
+            json.dump([{"id": i, "note": "x" * 700} for i in range(4000)] + [{"last": 1}], f, indent=1)
+        self.assertEqual(self.fd_bundle()._json_array_keys(path), ["id", "note", "last"])
+        for bad in ('{"id": 1}', '[1]', '[{"id": 1}', '[{"id": 1} {"id": 2}]', ''):
+            with open(path, "w") as f:
+                f.write(bad)
+            with self.assertRaises(self.fd_bundle().FolderError, msg=bad):
+                self.fd_bundle()._json_array_keys(path)
+
+    @staticmethod
+    def fd_bundle():
+        from lib import folder_bundle
+        return folder_bundle
 
     def test_one_file_from_a_container_link(self):
         self.azure.put("data", "sub/only.csv", b"id\n1\n")
-        self.azure.put("data", "notes.pdf", b"%PDF")
-        self.job("skald", "", EveryApplication.CSV)
+        self.job("skald", "", EveryApplication.CSV, sample="csv")
         self.run_job(self.skald(("generalized.csv", "id\n1\n")))
         self.assertEqual(self.seen, ["only.csv"])
         self.assertEqual(self.read_report(), ({"files": 1}, ["sub/only.csv"]))
+        self.azure.put("data", "notes.pdf", b"%PDF")
+        self.refused(r"holds 2 files \('notes.pdf', 'sub/only.csv'\) and one file was expected", "")
 
     def test_one_file_expected_but_several_found(self):
         for name in ("a.csv", "b.csv", "x/c.csv", "x/d.csv"):
@@ -270,7 +345,7 @@ class Folders(LinkJob):
     def test_container_link_without_a_usable_file_or_without_list(self):
         self.azure.put("data", "scan.dcm", DICOM)
         self.job("skald", "", EveryApplication.CSV)
-        with self.assertRaisesRegex(ValueError, "no file this job can read"):
+        with self.assertRaisesRegex(ValueError, "scan.dcm' is not a file this job can read"):
             self.fd.fetch_and_decrypt_tee()
         self.job("skald", "", EveryApplication.CSV, read=READ.replace("sp=rl", "sp=r"))
         with self.assertRaisesRegex(ValueError, "does not allow listing") as ctx:
@@ -278,10 +353,10 @@ class Folders(LinkJob):
         self.assertNotIn("SECRET", str(ctx.exception))
 
     def test_a_folder_reports_what_it_read_and_identical_files(self):
-        self.azure.put("data", "a.csv", b"id\n1\n2\n")
-        self.azure.put("data", "copy/a.csv", b"id\n1\n2\n")
-        self.azure.put("data", "copy/b.csv", b"id\n3\n4\n")
-        self.job("skald", "/", EveryApplication.CSV)
+        self.azure.put("data", "in/a.csv", b"id\n1\n2\n")
+        self.azure.put("data", "in/copy/a.csv", b"id\n1\n2\n")
+        self.azure.put("data", "in/copy/b.csv", b"id\n3\n4\n")
+        self.job("skald", "/in/", EveryApplication.CSV)
         self.run_job(self.skald(("generalized.csv", "id\n1\n")))
         report, names = self.read_report()
         self.assertEqual(report, {"files": 3, "records": 6, "identical_files": 1})
@@ -289,7 +364,7 @@ class Folders(LinkJob):
 
     def test_a_folder_with_encrypted_columns(self):
         self.azure.put("data", "a.csv", b"id,phone,email\n1,2,x\n")
-        self.azure.put("data", "sub/b.csv", b"id,phone,email\n2,3,y\n")
+        self.azure.put("data", "b.csv", b"id,phone,email\n2,3,y\n")
         self.job("skald", "/", {"data_type": "t", "t": {
             "insensitive_columns": ["id"],
             "encrypt": [{"phone": {"format_preserving": True}}, "email"]}})

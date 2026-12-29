@@ -230,6 +230,11 @@ def decrypt_bundle(bundle_path: str, private_key_path: "str | bytes", output_dir
                     print(f"  {url_type}: {decrypted_url.split('?')[0]}")
                 except Exception as e:
                     raise ValueError(f"Failed to decrypt {url_type}: {e}")
+        # The sample's file type, so the data behind a link can be checked
+        # against it. Absent from bundles made by an older page.
+        if 'inputFormat' in encrypted_urls:
+            decrypted_urls['inputFormat'] = decrypt_fernet_token(
+                encrypted_urls['inputFormat'], fernet_key).decode('utf-8')
         
         # Save decrypted URLs to a JSON file
         if decrypted_urls:

@@ -264,7 +264,7 @@ def _stage_folder_input(scratch_path, scratch_dir, upload_id, meta, fmt, output_
           f"record(s) combined under '{data_type}' -> {dest_path}")
 
 
-def _stage_cloud_folder(dataset_url, keyvault_url, output_dir, plain=False):
+def _stage_cloud_folder(dataset_url, keyvault_url, output_dir, plain=False, expected=None):
     """Blob mode, with a folder URL (lib/blob_folder.py): list the prefix once,
     check every limit from the listing, then
 
@@ -292,7 +292,7 @@ def _stage_cloud_folder(dataset_url, keyvault_url, output_dir, plain=False):
     else:
         http = BlobHttp(token_provider=lambda: get_mi_token(config.azure.storage_resource))
     try:
-        plan = blob_folder.list_and_plan(http, dataset_url, application, plain=plain)
+        plan = blob_folder.list_and_plan(http, dataset_url, application, plain=plain, expected=expected)
     except folder_bundle.FolderError as e:
         raise ValueError(f"Cloud folder rejected: {e}") from None
     print(f"Cloud folder: {plan.files_total} {plan.fmt} file(s) under "
@@ -331,7 +331,8 @@ def _stage_cloud_folder(dataset_url, keyvault_url, output_dir, plain=False):
         except folder_bundle.FolderError as e:
             raise ValueError(f"Cloud folder rejected: {e}") from None
         if plain:
-            P3DX_SDK.set_link_input([e.member_name for e in plan.entries], identical=plan.identical)
+            P3DX_SDK.set_link_input([e.member_name for e in plan.entries], identical=plan.identical,
+                                    ignored=plan.ignored)
         print(f"Cloud folder staged: {staged.files_total} FHIR Bundle file(s) under "
               f"'{data_type}' -> {output_dir}")
         return
@@ -341,11 +342,12 @@ def _stage_cloud_folder(dataset_url, keyvault_url, output_dir, plain=False):
     try:
         result = folder_bundle.combine_tabular(
             get_members(),
-            plan.fmt, section, dest_path, spool_dir=output_dir)
+            plan.fmt, section, dest_path, spool_dir=output_dir, same_columns=plain)
     except folder_bundle.FolderError as e:
         raise ValueError(f"Cloud folder rejected: {e}") from None
     if plain:
-        P3DX_SDK.set_link_input([e.member_name for e in plan.entries], result.records_in, plan.identical)
+        P3DX_SDK.set_link_input([e.member_name for e in plan.entries], result.records_in,
+                                plan.identical, plan.ignored)
     print(f"Cloud folder staged: {result.files_total} file(s), {result.records_in} "
           f"record(s) combined under '{data_type}' -> {dest_path}")
 
@@ -445,7 +447,7 @@ def _stage_link_input(urls, output_dir, output_format):
     sas_mode.check_writable(http, target, P3DX_SDK.customer_folder())
 
     if blob_folder.is_folder_url(source):
-        _stage_cloud_folder(source, None, output_dir, plain=True)
+        _stage_cloud_folder(source, None, output_dir, plain=True, expected=urls.get("inputFormat"))
         return
 
     etag, name = None, "/".join(unquote(urlparse(source).path).split("/")[2:])
@@ -457,6 +459,10 @@ def _stage_link_input(urls, output_dir, output_format):
             raise ValueError(f"Data link rejected: {e}") from None
         source, etag, name = sas_mode.blob_url(source, entry.blob_name), entry.etag, entry.blob_name
 
+    try:
+        blob_folder.check_format(blob_folder.format_of(name), urls.get("inputFormat"))
+    except folder_bundle.FolderError as e:
+        raise ValueError(f"Data link rejected: {e}") from None
     filename = _input_filename(source, output_format)
     ext = os.path.splitext(filename)[1].lower()
     fmt = {".csv": "csv", ".json": "json", ".xlsx": "excel", ".xls": "excel",
@@ -472,6 +478,13 @@ def _stage_link_input(urls, output_dir, output_format):
         os.unlink(path)
         raise ValueError(f"the file behind the data link is not a {fmt.upper()} file. "
                          "Encrypted files cannot be used with a temporary link.")
+    if fmt in ("csv", "json", "excel") and P3DX_SDK.current_application() == "skald":
+        try:
+            _, section = folder_bundle.load_section(config.paths.tee_input_config)
+            folder_bundle.check_table_matches(path, fmt, section)
+        except folder_bundle.FolderError as e:
+            os.unlink(path)
+            raise ValueError(f"Data link rejected: {e}") from None
     P3DX_SDK.set_link_input([name])
     print(f"Temporary-link input staged: {size} bytes")
 
